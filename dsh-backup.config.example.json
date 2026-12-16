@@ -1,0 +1,14 @@
+{
+  "repo": "",
+  "exportDir": "D:\\dsh-snapshot",
+  "dshHome": "",
+  "branch": "main",
+  "remoteUrl": "",
+  "profile": "desktop",
+  "backupDir": "",
+  "autoInstallPlugins": true,
+  "workspaceExcludeDirs": [".git", "node_modules", ".godot", "__pycache__", ".venv", "venv", ".cache", ".dsh-tmp"],
+  "workspaceExcludeFiles": [".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", ".npmrc", ".netrc", "id_rsa", "id_ed25519", "dsh-backup.config.json", "Thumbs.db", ".DS_Store"],
+  "workspacePathMap": {},
+  "extraWorkspaces": []
+}

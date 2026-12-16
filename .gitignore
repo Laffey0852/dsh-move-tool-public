@@ -1,0 +1,11 @@
+# Local configuration (contains machine-specific paths)
+dsh-backup.config.json
+
+# Runtime/temporary files
+.dsh-tmp/
+*.log
+*.tmp
+
+# OS metadata
+Thumbs.db
+.DS_Store
