@@ -25,7 +25,9 @@
     push            snapshot local DSH + workspaces, commit, push
     export          write a snapshot folder without Git (optional -Zip)
     check           compare repo snapshot with local data (read-only)
+    preview-restore show what restore would create/overwrite/delete (read-only)
     restore         backup local and apply the snapshot
+    restore-backup  restore a full local backup folder (for rollback)
     status          show repo / snapshot / local state
     install-plugins install profile plugins from the restored lockfile
 
@@ -41,7 +43,7 @@
     - DSH must be fully closed before push/restore.
 
 .PARAMETER Action
-  init | push | export | check | restore | status | install-plugins
+  init | push | export | check | preview-restore | restore | restore-backup | status | install-plugins
 
 .PARAMETER Repo
   Path to the local Git repository. Defaults to config "repo", then the
@@ -52,6 +54,19 @@
   Only for export: destination snapshot folder. It must be empty, or contain
   an existing DSH snapshot (manifest.json) to refresh. The folder must not
   overlap DSH_HOME or contain a workspace.
+
+.PARAMETER PathMapFile
+  JSON file containing a flat object mapping source workspace paths to target
+  workspace paths, e.g. {"D:\\old-ws":"E:\\new-ws"}. Used by restore,
+  preview-restore and restore-backup. It also rewrites workspace.json and
+  session header cwd values so sessions follow the moved workspace.
+
+.PARAMETER PreviewFile
+  With preview-restore: write the preview result JSON to this path.
+
+.PARAMETER BackupPath
+  With restore-backup: path to a full backup folder (contains dsh-home and/or
+  workspaces). Used for one-click rollback from the backup manager.
 
 .PARAMETER Zip
   With export: create <OutDir>.zip next to the snapshot folder. The ZIP has
@@ -114,7 +129,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0, Mandatory = $true)]
-    [ValidateSet('init', 'push', 'export', 'check', 'restore', 'status', 'install-plugins')]
+    [ValidateSet('init', 'push', 'export', 'check', 'preview-restore', 'restore', 'restore-backup', 'status', 'install-plugins')]
     [string]$Action,
 
     [string]$Repo,
@@ -125,6 +140,9 @@ param(
     [string]$Profile,
     [string]$BackupDir,
     [string]$Message,
+    [string]$PathMapFile,
+    [string]$PreviewFile,
+    [string]$BackupPath,
     [switch]$Pull,
     [switch]$AllowRunning,
     [switch]$AllowSecrets,
@@ -264,6 +282,60 @@ function Read-JsonFile {
     catch { throw ("Invalid JSON in {0}: {1}" -f $Path, $_.Exception.Message) }
 }
 
+$script:SuppressCancel = $false
+function Write-ToolProgress {
+    param([int]$Percent, [string]$Message)
+    $pf = $env:DSH_TOOL_PROGRESS_FILE
+    if (-not $pf) { return }
+    try {
+        $dir = Split-Path -Parent $pf
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        if ($Percent -lt 0) { $Percent = 0 }
+        if ($Percent -gt 100) { $Percent = 100 }
+        $enc = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false
+        [IO.File]::AppendAllText($pf, ("{0}`t{1}`n" -f $Percent, $Message), $enc)
+    } catch { }
+}
+
+function Assert-NotCancelled {
+    if ($script:SuppressCancel) { return }
+    $cf = $env:DSH_TOOL_CANCEL_FILE
+    if ($cf -and (Test-Path -LiteralPath $cf)) {
+        throw 'Operation cancelled.'
+    }
+}
+
+function Test-AbsoluteWinPath {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    return ($Path -match '^[A-Za-z]:[\\/]' -or $Path -match '^\\\\[^\\]+\\[^\\]+')
+}
+
+function ConvertTo-NativeArg {
+    param([string]$Argument)
+    if ($null -eq $Argument) { return '""' }
+    if ($Argument.Length -eq 0) { return '""' }
+    if ($Argument -notmatch '[\s"]') { return $Argument }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashes = 0
+    foreach ($ch in $Argument.ToCharArray()) {
+        if ($ch -eq '\') {
+            $backslashes++
+        } elseif ($ch -eq '"') {
+            if ($backslashes -gt 0) { [void]$sb.Append('\' * ($backslashes * 2 + 1)) } else { [void]$sb.Append('\') }
+            [void]$sb.Append('"')
+            $backslashes = 0
+        } else {
+            if ($backslashes -gt 0) { [void]$sb.Append('\' * $backslashes); $backslashes = 0 }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($backslashes -gt 0) { [void]$sb.Append('\' * ($backslashes * 2)) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
 function Test-DshRunning {
     try {
         $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
@@ -350,6 +422,38 @@ function Get-DshVersion {
     return 'unknown'
 }
 
+function Resolve-ToolNode {
+    $candidates = @()
+    $cmd = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { $candidates += $cmd.Source }
+    if ($env:DSH_NODE_EXECUTABLE) { $candidates += $env:DSH_NODE_EXECUTABLE }
+    if ($env:DSH_INSTALL_DIR) {
+        $candidates += (Join-Path $env:DSH_INSTALL_DIR 'resources\runtime\primary-runtime\dependencies\node\bin\node.exe')
+    }
+    if ($env:DSH_HOME) {
+        $candidates += (Join-Path $env:DSH_HOME 'dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe')
+    }
+    if ($DshHome) {
+        $candidates += (Join-Path $DshHome 'dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe')
+    }
+    if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'nodejs\node.exe') }
+    $dshExe = Resolve-DshCli
+    if ($dshExe) {
+        $installRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $dshExe)))
+        if ($installRoot) {
+            $candidates += (Join-Path $installRoot 'resources\runtime\primary-runtime\dependencies\node\bin\node.exe')
+        }
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) {
+            $leaf = [IO.Path]::GetFileName($c)
+            $electron = ($leaf -notmatch '^node(\.exe)?$')
+            return [pscustomobject]@{ File = $c; Electron = $electron }
+        }
+    }
+    return $null
+}
+
 function Invoke-Robocopy {
     param(
         [Parameter(Mandatory = $true)][string]$Source,
@@ -358,17 +462,49 @@ function Invoke-Robocopy {
         [string[]]$ExcludeFiles = @(),
         [switch]$Mirror
     )
+    Assert-NotCancelled
     $roboArgs = @($Source, $Destination)
     if ($Mirror) { $roboArgs += '/MIR' } else { $roboArgs += '/E' }
     $roboArgs += @('/R:1', '/W:1', '/COPY:DAT', '/DCOPY:DAT', '/NFL', '/NDL', '/NJH', '/NJS', '/NP')
     if (@($ExcludeDirs).Count -gt 0) { $roboArgs += '/XD'; $roboArgs += @($ExcludeDirs) }
     if (@($ExcludeFiles).Count -gt 0) { $roboArgs += '/XF'; $roboArgs += @($ExcludeFiles) }
-    $old = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    $out = & robocopy @roboArgs 2>&1 | ForEach-Object { $_.ToString() }
-    $code = $LASTEXITCODE
-    $ErrorActionPreference = $old
-    $global:LASTEXITCODE = 0
+    $useAsync = [bool]($env:DSH_TOOL_PROGRESS_FILE -or $env:DSH_TOOL_CANCEL_FILE)
+    $out = @()
+    $code = 0
+    if ($useAsync) {
+        $tmpBase = [IO.Path]::GetTempPath()
+        $tok = [guid]::NewGuid().ToString('N')
+        $outPath = Join-Path $tmpBase ("dsh-robo-{0}.out" -f $tok)
+        $errPath = Join-Path $tmpBase ("dsh-robo-{0}.err" -f $tok)
+        $proc = $null
+        try {
+            $argLine = (@($roboArgs | ForEach-Object { ConvertTo-NativeArg ([string]$_) }) -join ' ')
+            $proc = Start-Process -FilePath 'robocopy.exe' -ArgumentList $argLine -PassThru -WindowStyle Hidden -RedirectStandardOutput $outPath -RedirectStandardError $errPath
+            while (-not $proc.HasExited) {
+                if (-not $script:SuppressCancel -and $env:DSH_TOOL_CANCEL_FILE -and (Test-Path -LiteralPath $env:DSH_TOOL_CANCEL_FILE)) {
+                    try { & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null } catch { }
+                    try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+                    throw 'Operation cancelled.'
+                }
+                Start-Sleep -Milliseconds 150
+            }
+            $code = $proc.ExitCode
+            if (Test-Path -LiteralPath $outPath) { $out += @(Get-Content -LiteralPath $outPath -ErrorAction SilentlyContinue | ForEach-Object { [string]$_ }) }
+            if (Test-Path -LiteralPath $errPath) { $out += @(Get-Content -LiteralPath $errPath -ErrorAction SilentlyContinue | ForEach-Object { [string]$_ }) }
+        } finally {
+            if ($proc -and -not $proc.HasExited) { try { $proc.Kill() } catch { } }
+            Remove-Item -LiteralPath $outPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $errPath -Force -ErrorAction SilentlyContinue
+            $global:LASTEXITCODE = 0
+        }
+    } else {
+        $old = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $out = & robocopy @roboArgs 2>&1 | ForEach-Object { $_.ToString() }
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = $old
+        $global:LASTEXITCODE = 0
+    }
     if ($code -ge 8) {
         throw ("robocopy failed (exit {0}): {1} -> {2}`n{3}" -f $code, $Source, $Destination, (($out | Select-Object -Last 12) -join "`n"))
     }
@@ -470,7 +606,7 @@ id_ed25519
     # Snapshots must keep exact bytes; never let Git normalize CRLF/LF.
     Write-Utf8NoBom -Path $attrPath -Text "* -text`n"
     if ($Repo.TrimEnd('\') -ne $scriptDir.TrimEnd('\')) {
-        foreach ($f in @('dsh-git-backup.ps1', 'dsh-oneclick.ps1', 'dsh-gui.ps1', 'README.md', 'dsh-backup.config.example.json')) {
+        foreach ($f in @('dsh-git-backup.ps1', 'dsh-oneclick.ps1', 'dsh-gui.ps1', 'dsh-session-helper.js', 'dsh-session-move.ps1', 'README.md', 'dsh-backup.config.example.json')) {
             $src = Join-Path $scriptDir $f
             if (Test-Path -LiteralPath $src -PathType Leaf) {
                 Copy-Item -LiteralPath $src -Destination (Join-Path $Repo $f) -Force
@@ -587,6 +723,12 @@ function Get-WorkspaceExcludeDirs {
 
 function Get-WorkspaceTarget {
     param([string]$SourcePath, $Map)
+    if ($null -ne $script:OverridePathMap) {
+        $k = ([IO.Path]::GetFullPath($SourcePath).TrimEnd('\')).ToLowerInvariant()
+        if ($script:OverridePathMap.ContainsKey($k)) {
+            return [string]$script:OverridePathMap[$k]
+        }
+    }
     if ($null -ne $Map) {
         foreach ($prop in $Map.PSObject.Properties) {
             if ([string]::Equals([string]$prop.Name, $SourcePath, [StringComparison]::OrdinalIgnoreCase)) {
@@ -908,32 +1050,63 @@ function Get-SnapshotSecretFindings {
 }
 
 function Backup-LocalState {
+    param([string]$Reason = 'restore')
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $dest = Join-Path $BackupDir $stamp
-    $did = $false
-    if (Test-Path -LiteralPath $DshHome -PathType Container) {
-        $ex = @(
-            (Join-Path $DshHome 'cache'),
-            (Join-Path $DshHome 'logs'),
-            (Join-Path $DshHome 'telemetry'),
-            (Join-Path $DshHome 'dsh-runtimes'),
-            (Join-Path $DshHome 'skills-management'),
-            (Join-Path $DshHome 'dsh-market'),
-            'node_modules'
-        )
-        Invoke-Robocopy -Source $DshHome -Destination (Join-Path $dest 'dsh-home') -ExcludeDirs $ex
-        $did = $true
+    if (Test-Path -LiteralPath $dest) {
+        $dest = Join-Path $BackupDir ($stamp + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
     }
-    foreach ($w in @(Get-WorkspacePaths)) {
-        if (Test-Path -LiteralPath $w -PathType Container) {
-            $rel = Get-WorkspaceRel -Path $w
-            $dst = Join-Path (Join-Path $dest 'workspaces') $rel
-            Invoke-Robocopy -Source $w -Destination $dst -ExcludeDirs $workspaceExcludeDirs -ExcludeFiles $workspaceExcludeFiles
+    $did = $false
+    $wsInfo = @()
+    try {
+        if (Test-Path -LiteralPath $DshHome -PathType Container) {
+            $ex = @(
+                (Join-Path $DshHome 'cache'),
+                (Join-Path $DshHome 'logs'),
+                (Join-Path $DshHome 'telemetry'),
+                (Join-Path $DshHome 'dsh-runtimes'),
+                (Join-Path $DshHome 'skills-management'),
+                (Join-Path $DshHome 'dsh-market'),
+                'node_modules'
+            )
+            Write-ToolProgress 6 'Backing up local DSH state ...'
+            Invoke-Robocopy -Source $DshHome -Destination (Join-Path $dest 'dsh-home') -ExcludeDirs $ex
             $did = $true
         }
+        foreach ($w in @(Get-WorkspacePaths)) {
+            if (Test-Path -LiteralPath $w -PathType Container) {
+                $rel = Get-WorkspaceRel -Path $w
+                $dst = Join-Path (Join-Path $dest 'workspaces') $rel
+                Write-ToolProgress 8 ('Backing up workspace: {0}' -f $w)
+                Invoke-Robocopy -Source $w -Destination $dst -ExcludeDirs $workspaceExcludeDirs -ExcludeFiles $workspaceExcludeFiles
+                $did = $true
+                $wsInfo += [pscustomobject]@{
+                    path        = $w
+                    snapshotDir = ('workspaces/' + ($rel -replace '\\', '/'))
+                }
+            }
+        }
+        if (-not $did) { return $null }
+        $info = [pscustomobject]@{
+            schemaVersion = 1
+            type          = 'full'
+            createdAt     = [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz')
+            machine       = $env:COMPUTERNAME
+            dshHome       = $DshHome
+            reason        = $Reason
+            workspaces    = @($wsInfo)
+        }
+        Write-Utf8NoBom -Path (Join-Path $dest 'backup-info.json') -Text ($info | ConvertTo-Json -Depth 6)
+    } catch {
+        try {
+            if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue }
+        } catch { }
+        throw
     }
-    if (-not $did) { return $null }
-    $backups = @(Get-ChildItem -LiteralPath $BackupDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+    $backups = @(Get-ChildItem -LiteralPath $BackupDir -Directory -ErrorAction SilentlyContinue | Where-Object {
+        (Test-Path -LiteralPath (Join-Path $_.FullName 'dsh-home') -PathType Container) -or
+        (Test-Path -LiteralPath (Join-Path $_.FullName 'backup-info.json') -PathType Leaf)
+    } | Sort-Object Name -Descending)
     $backups | Select-Object -Skip 3 | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -1110,6 +1283,368 @@ function Invoke-PluginInstall {
         throw ("Plugin install failed (exit {0}). Check network/GitHub access, or open DSH and install/update the plugins from the plugin market using plugins-manifest.json." -f $code)
     }
     Write-Host 'Plugin install finished. You can update plugins later from the DSH plugin market.'
+}
+
+# ---------------------------------------------------------------------------
+# Workspace path remapping, restore preview, backup restore helpers
+# ---------------------------------------------------------------------------
+$script:OverridePathMap = $null
+if ($PathMapFile) {
+    if (-not (Test-Path -LiteralPath $PathMapFile -PathType Leaf)) {
+        throw ("PathMapFile not found: {0}" -f $PathMapFile)
+    }
+    try { $pm = Get-Content -Raw -Encoding UTF8 -LiteralPath $PathMapFile | ConvertFrom-Json }
+    catch { throw ("Invalid PathMapFile JSON ({0}): {1}" -f $PathMapFile, $_.Exception.Message) }
+    if ($null -eq $pm) { throw ("PathMapFile is empty: {0}" -f $PathMapFile) }
+    $om = @{}
+    foreach ($prop in $pm.PSObject.Properties) {
+        $srcRaw = [string]$prop.Name
+        $dstRaw = [string]$prop.Value
+        if (-not $srcRaw -or -not $dstRaw) { throw 'PathMapFile contains an empty source or target path.' }
+        if (-not (Test-AbsoluteWinPath $srcRaw)) { throw ("PathMapFile source is not an absolute Windows path: {0}" -f $srcRaw) }
+        if (-not (Test-AbsoluteWinPath $dstRaw)) { throw ("PathMapFile target is not an absolute Windows path: {0}" -f $dstRaw) }
+        $srcFull = [IO.Path]::GetFullPath($srcRaw).TrimEnd('\')
+        $dstFull = [IO.Path]::GetFullPath($dstRaw).TrimEnd('\')
+        $om[$srcFull.ToLowerInvariant()] = $dstFull
+    }
+    $script:OverridePathMap = $om
+}
+
+function Get-RestoreWorkspaceItems {
+    param($Manifest, [bool]$DoPluginsOnly = $false)
+    $items = @()
+    if ($DoPluginsOnly) { return @() }
+    foreach ($ws in @($Manifest.workspaces)) {
+        if ($null -eq $ws) { continue }
+        $src = [IO.Path]::GetFullPath([string]$ws.path).TrimEnd('\')
+        $tgt = Get-WorkspaceTarget -SourcePath $src -Map $workspacePathMap
+        $items += [pscustomobject]@{
+            source      = $src
+            target      = $tgt
+            snapshotDir = ([string]$ws.snapshotDir -replace '/', '\')
+        }
+    }
+    return @($items)
+}
+
+function New-RestoreMapFile {
+    param($Items)
+    $map = @{}
+    foreach ($it in @($Items)) {
+        if (-not [string]::Equals([string]$it.source, [string]$it.target, [StringComparison]::OrdinalIgnoreCase)) {
+            $map[[string]$it.source] = [string]$it.target
+        }
+    }
+    if ($map.Count -eq 0) { return $null }
+    $file = Join-Path ([IO.Path]::GetTempPath()) ('dsh-restore-map-' + [guid]::NewGuid().ToString('N') + '.json')
+    Write-Utf8NoBom -Path $file -Text ($map | ConvertTo-Json -Depth 3)
+    return $file
+}
+
+function Invoke-SessionRemap {
+    param([string]$MapFile)
+    if (-not $MapFile) { return }
+    $helper = Join-Path $scriptDir 'dsh-session-helper.js'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw ("Path mapping requires dsh-session-helper.js in the tool folder: {0}. Update the DSH Move Tool files first." -f $helper)
+    }
+    $node = Resolve-ToolNode
+    if (-not $node) {
+        throw 'Node.js runtime was not found. Cannot remap workspace paths in sessions. Install Node 24+ or run from the DSH app folder.'
+    }
+    $resFile = Join-Path ([IO.Path]::GetTempPath()) ('dsh-remap-' + [guid]::NewGuid().ToString('N') + '.json')
+    $oldElectron = $env:ELECTRON_RUN_AS_NODE
+    try {
+        if ($node.Electron) { $env:ELECTRON_RUN_AS_NODE = '1' }
+        $oldPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $out = & $node.File $helper 'remap' '--dsh-home' $DshHome '--map-file' $MapFile '--result-file' $resFile 2>&1
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = $oldPref
+        $global:LASTEXITCODE = 0
+        if ($code -ne 0) {
+            $detail = (@($out | ForEach-Object { $_.ToString() }) -join "`n")
+            throw ("Workspace path remap failed (exit {0}): {1}" -f $code, $detail.Trim())
+        }
+        if (Test-Path -LiteralPath $resFile -PathType Leaf) {
+            try {
+                $r = Read-JsonFile -Path $resFile
+                if ($r) {
+                    Write-Host ("Workspace remap: workspacesUpdated={0}, sessionsScanned={1}, sessionsChanged={2}, sessionsMoved={3}" -f $r.workspacesUpdated, $r.sessionsScanned, $r.sessionsChanged, $r.sessionsMoved)
+                }
+            } catch { }
+        }
+    } finally {
+        if ($null -eq $oldElectron) { Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue }
+        else { $env:ELECTRON_RUN_AS_NODE = $oldElectron }
+        Remove-Item -LiteralPath $resFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-ExcludedFileName {
+    param([string]$Name, [string[]]$Patterns)
+    foreach ($p in @($Patterns)) {
+        if ($p -and ($Name -like $p)) { return $true }
+    }
+    return $false
+}
+
+function Get-FilesUnderRoot {
+    param([string]$Root, [string[]]$ExcludeDirs = @(), [string[]]$ExcludeFiles = @())
+    $result = New-Object System.Collections.ArrayList
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return @() }
+    $exFull = @{}
+    $exNames = @{}
+    foreach ($d in @($ExcludeDirs)) {
+        if (-not $d) { continue }
+        $dn = ([string]$d).TrimEnd('\')
+        if (Test-AbsoluteWinPath $dn) { $exFull[$dn.ToLowerInvariant()] = $true }
+        else { $exNames[$dn.ToLowerInvariant()] = $true }
+    }
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($rootFull)
+    while ($stack.Count -gt 0) {
+        $dir = [string]$stack.Pop()
+        foreach ($d in @(Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue)) {
+            try { if (($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue } } catch { }
+            $df = $d.FullName.TrimEnd('\')
+            if ($exFull.ContainsKey($df.ToLowerInvariant())) { continue }
+            if ($exNames.ContainsKey($d.Name.ToLowerInvariant())) { continue }
+            $stack.Push($df)
+        }
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction SilentlyContinue)) {
+            if (Test-ExcludedFileName -Name $f.Name -Patterns $ExcludeFiles) { continue }
+            [void]$result.Add($f.FullName)
+        }
+    }
+    return @($result)
+}
+
+function Get-RestorePreview {
+    param($Manifest, [bool]$DoPluginsOnly = $false)
+    $createList = New-Object System.Collections.ArrayList
+    $overwriteList = New-Object System.Collections.ArrayList
+    $deleteList = New-Object System.Collections.ArrayList
+    $deleteSeen = @{}
+    $expected = @{}
+    $bytesToWrite = [long]0
+    $wsItems = @(Get-RestoreWorkspaceItems -Manifest $Manifest -DoPluginsOnly $DoPluginsOnly)
+
+    $coreNames = @(
+        'sessions', 'storages', 'attachments', 'skills', 'profiles',
+        'cache', 'logs', 'telemetry', 'dsh-runtimes', 'ds-harness-remote',
+        '.ds-harness-remote-migration', 'skills-management',
+        'dsh-im-connect', 'dsh-market'
+    )
+    $coreSet = @{}
+    foreach ($n in $coreNames) { $coreSet[$n.ToLowerInvariant()] = $true }
+
+    $scopeFiles = @($Manifest.files)
+    $pluginDataNames = @()
+    if ($DoPluginsOnly) {
+        $tmpScope = New-Object System.Collections.ArrayList
+        $seenPluginName = @{}
+        foreach ($f in @($Manifest.files)) {
+            $rel = ([string]$f.path) -replace '\\', '/'
+            if (-not $rel.StartsWith('dsh-home/', [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $rest = $rel.Substring('dsh-home/'.Length)
+            $slash = $rest.IndexOf('/')
+            if ($slash -lt 0) {
+                $leaf = $rest.ToLowerInvariant()
+                if ($leaf -eq 'cordis.yml' -or $leaf -eq 'cordis.patch.yml' -or $leaf -eq 'cordis.patch.yml.backup') {
+                    [void]$tmpScope.Add($f)
+                }
+                continue
+            }
+            $top = $rest.Substring(0, $slash)
+            if ($top.Equals('profiles', [StringComparison]::OrdinalIgnoreCase)) {
+                [void]$tmpScope.Add($f)
+            } elseif (-not $coreSet.ContainsKey($top.ToLowerInvariant())) {
+                [void]$tmpScope.Add($f)
+                if (-not $seenPluginName.ContainsKey($top.ToLowerInvariant())) {
+                    $seenPluginName[$top.ToLowerInvariant()] = $true
+                    $pluginDataNames += $top
+                }
+            }
+        }
+        $scopeFiles = @($tmpScope)
+    }
+
+    foreach ($f in $scopeFiles) {
+        $target = Resolve-LocalTargetForFile -RepoRelPath ([string]$f.path) -Manifest $Manifest
+        if (-not $target) { continue }
+        $expected[[IO.Path]::GetFullPath($target).ToLowerInvariant()] = $true
+        $need = 'create'
+        if (Test-Path -LiteralPath $target -PathType Leaf) {
+            $item = Get-Item -LiteralPath $target -Force
+            $same = $false
+            if ([long]$item.Length -eq [long]$f.size) {
+                $same = ((Get-Sha256 -Path $target) -eq ([string]$f.sha256).ToLowerInvariant())
+            }
+            $need = if ($same) { 'same' } else { 'overwrite' }
+        }
+        if ($need -eq 'create') {
+            [void]$createList.Add([string]$f.path)
+            $bytesToWrite += [long]$f.size
+        } elseif ($need -eq 'overwrite') {
+            [void]$overwriteList.Add([string]$f.path)
+            $bytesToWrite += [long]$f.size
+        }
+    }
+
+    $scanRoots = @()
+    if ($DoPluginsOnly) {
+        $scanRoots += [pscustomobject]@{
+            Root      = (Join-Path $DshHome 'profiles')
+            ExDirs    = @('node_modules', 'cache', 'logs')
+            ExFiles   = @(Get-HomeExcludeFilePatterns)
+            Prefix    = 'dsh-home/profiles'
+        }
+        foreach ($pn in $pluginDataNames) {
+            $scanRoots += [pscustomobject]@{
+                Root      = (Join-Path $DshHome $pn)
+                ExDirs    = @('node_modules')
+                ExFiles   = @(Get-HomeExcludeFilePatterns)
+                Prefix    = ('dsh-home/' + $pn)
+            }
+        }
+    } else {
+        $pluginsInSnapshot = $true
+        if ($Manifest.PSObject.Properties.Name -contains 'pluginsMigrated') {
+            $pluginsInSnapshot = [bool]$Manifest.pluginsMigrated
+        }
+        $homeExDirs = @(Get-HomeSnapshotExcludeDirs)
+        $homeExDirs += 'node_modules'
+        if (-not $pluginsInSnapshot) {
+            $homeExDirs += (Join-Path $DshHome 'profiles')
+            foreach ($d in @(Get-PluginDataDirs)) { $homeExDirs += $d }
+            if ($Manifest.PSObject.Properties.Name -contains 'skippedPluginDirs') {
+                foreach ($n in @($Manifest.skippedPluginDirs)) {
+                    if ($n) { $homeExDirs += (Join-Path $DshHome ([string]$n)) }
+                }
+            }
+        }
+        if ($Repo.StartsWith($DshHome.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $homeExDirs += $Repo }
+        $scanRoots += [pscustomobject]@{
+            Root      = $DshHome
+            ExDirs    = $homeExDirs
+            ExFiles   = @(Get-HomeExcludeFilePatterns)
+            Prefix    = 'dsh-home'
+        }
+        foreach ($ws in $wsItems) {
+            $scanRoots += [pscustomobject]@{
+                Root      = $ws.target
+                ExDirs    = @(Get-WorkspaceExcludeDirs -WorkspacePath $ws.target)
+                ExFiles   = @($workspaceExcludeFiles)
+                Prefix    = ('workspaces/' + ((Get-WorkspaceRel -Path $ws.source) -replace '\\', '/'))
+            }
+        }
+    }
+
+    foreach ($sr in $scanRoots) {
+        if (-not (Test-Path -LiteralPath $sr.Root -PathType Container)) { continue }
+        $rootFull = [IO.Path]::GetFullPath([string]$sr.Root).TrimEnd('\')
+        foreach ($f in @(Get-FilesUnderRoot -Root $rootFull -ExcludeDirs $sr.ExDirs -ExcludeFiles $sr.ExFiles)) {
+            $key = $f.ToLowerInvariant()
+            if ($expected.ContainsKey($key)) { continue }
+            if ($deleteSeen.ContainsKey($key)) { continue }
+            $deleteSeen[$key] = $true
+            $rel = $f.Substring($rootFull.Length).TrimStart('\') -replace '\\', '/'
+            [void]$deleteList.Add(([string]$sr.Prefix + '/' + $rel))
+        }
+    }
+
+    $wsOutput = @()
+    foreach ($ws in $wsItems) {
+        $wsOutput += [pscustomobject]@{ source = $ws.source; target = $ws.target }
+    }
+    return [pscustomobject]@{
+        ok = $true
+        repo = $Repo
+        dshHome = $DshHome
+        pluginsOnly = [bool]$DoPluginsOnly
+        workspaces = @($wsOutput)
+        counts = [pscustomobject]@{
+            create = $createList.Count
+            overwrite = $overwriteList.Count
+            delete = $deleteList.Count
+        }
+        bytesToWrite = [long]$bytesToWrite
+        samples = [pscustomobject]@{
+            create = @($createList | Select-Object -First 5)
+            overwrite = @($overwriteList | Select-Object -First 5)
+            delete = @($deleteList | Select-Object -First 5)
+        }
+    }
+}
+
+function Get-BackupWorkspaceItems {
+    param([string]$BkPath)
+    $items = @()
+    $infoPath = Join-Path $BkPath 'backup-info.json'
+    if (Test-Path -LiteralPath $infoPath -PathType Leaf) {
+        $info = Read-JsonFile -Path $infoPath
+        foreach ($w in @($info.workspaces)) {
+            if ($null -eq $w) { continue }
+            $src = [string]$w.path
+            $snapRel = [string]$w.snapshotDir
+            if (-not $src -or -not $snapRel) { continue }
+            $items += [pscustomobject]@{
+                source = ([IO.Path]::GetFullPath($src).TrimEnd('\'))
+                snapshotDir = ($snapRel -replace '/', '\')
+            }
+        }
+        if ($items.Count -gt 0) { return @($items) }
+    }
+    $wj = Join-Path $BkPath 'dsh-home\storages\workspace.json'
+    if (Test-Path -LiteralPath $wj -PathType Leaf) {
+        try {
+            $j = Get-Content -Raw -Encoding UTF8 -LiteralPath $wj | ConvertFrom-Json
+            if ($j.tables -and $j.tables.workspaces) {
+                foreach ($prop in $j.tables.workspaces.PSObject.Properties) {
+                    $p = [string]$prop.Value.path
+                    if ($p) {
+                        $pFull = [IO.Path]::GetFullPath($p).TrimEnd('\')
+                        $items += [pscustomobject]@{
+                            source = $pFull
+                            snapshotDir = ('workspaces\' + (Get-WorkspaceRel -Path $pFull))
+                        }
+                    }
+                }
+            }
+        } catch { }
+    }
+    return @($items)
+}
+
+function Restore-FullBackupRaw {
+    param([string]$BkPath)
+    $bkHome = Join-Path $BkPath 'dsh-home'
+    if (Test-Path -LiteralPath $bkHome -PathType Container) {
+        if (-not (Test-Path -LiteralPath $DshHome -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $DshHome | Out-Null
+        }
+        $ex = @(
+            (Join-Path $DshHome 'cache'),
+            (Join-Path $DshHome 'logs'),
+            (Join-Path $DshHome 'telemetry'),
+            (Join-Path $DshHome 'dsh-runtimes'),
+            (Join-Path $DshHome 'skills-management'),
+            (Join-Path $DshHome 'dsh-market'),
+            'node_modules'
+        )
+        Invoke-Robocopy -Source $bkHome -Destination $DshHome -ExcludeDirs $ex -Mirror
+    }
+    foreach ($w in @(Get-BackupWorkspaceItems -BkPath $BkPath)) {
+        $snapPath = Join-Path $BkPath $w.snapshotDir
+        if (-not (Test-Path -LiteralPath $snapPath -PathType Container)) { continue }
+        $target = $w.source
+        if (-not (Test-Path -LiteralPath $target -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $target | Out-Null
+        }
+        Invoke-Robocopy -Source $snapPath -Destination $target -ExcludeDirs @(Get-WorkspaceExcludeDirs -WorkspacePath $target) -ExcludeFiles $workspaceExcludeFiles -Mirror
+    }
 }
 
 # ===========================================================================
@@ -1450,6 +1985,37 @@ if ($Action -eq 'check') {
 }
 
 # ===========================================================================
+# Action: preview-restore
+# ===========================================================================
+if ($Action -eq 'preview-restore') {
+    $m = Read-Manifest
+    $pluginsInSnapshot = $true
+    if ($m.PSObject.Properties.Name -contains 'pluginsMigrated') {
+        $pluginsInSnapshot = [bool]$m.pluginsMigrated
+    }
+    $pluginOnlySnapshot = $false
+    if ($m.PSObject.Properties.Name -contains 'pluginsOnly') {
+        $pluginOnlySnapshot = [bool]$m.pluginsOnly
+    }
+    $doPluginsOnly = ([bool]$PluginsOnly -or $pluginOnlySnapshot)
+    if ($doPluginsOnly -and -not $pluginsInSnapshot) {
+        throw 'This snapshot was exported without plugins (-SkipPlugins), so there are no plugins to restore in plugins-only mode.'
+    }
+    Write-ToolProgress 5 'Analyzing restore changes ...'
+    $preview = Get-RestorePreview -Manifest $m -DoPluginsOnly $doPluginsOnly
+    $json = $preview | ConvertTo-Json -Depth 8
+    if ($PreviewFile) {
+        Write-Utf8NoBom -Path $PreviewFile -Text $json
+    }
+    Write-Host ("Restore preview: create={0}, overwrite={1}, delete={2}, bytesToWrite={3}" -f $preview.counts.create, $preview.counts.overwrite, $preview.counts.delete, $preview.bytesToWrite)
+    foreach ($w in @($preview.workspaces)) {
+        Write-Host ("  workspace: {0} -> {1}" -f $w.source, $w.target)
+    }
+    Write-ToolProgress 100 'Preview complete.'
+    return
+}
+
+# ===========================================================================
 # Action: restore
 # ===========================================================================
 if ($Action -eq 'restore') {
@@ -1472,7 +2038,7 @@ if ($Action -eq 'restore') {
         Write-Warning ("DSH version mismatch ({0} snapshot vs {1} local); continuing because -Force was given." -f $snapDshVersion, $localDshVersion)
     }
 
-    Write-Host 'Verifying repository snapshot integrity ...'
+    Write-ToolProgress 1 'Verifying snapshot integrity ...'
     Assert-RepoIntegrity -Manifest $m
 
     $pluginsInSnapshot = $true
@@ -1488,99 +2054,136 @@ if ($Action -eq 'restore') {
         throw 'This snapshot was exported without plugins (-SkipPlugins), so there are no plugins to restore in plugins-only mode.'
     }
 
-    if (-not $NoBackup) {
-        $hasLocal = (Test-Path -LiteralPath $DshHome -PathType Container)
-        if (-not $hasLocal) {
-            foreach ($ws in @($m.workspaces)) {
-                $t = Get-WorkspaceTarget -SourcePath ([string]$ws.path) -Map $workspacePathMap
-                if (Test-Path -LiteralPath $t -PathType Container) { $hasLocal = $true; break }
-            }
-        }
-        if ($hasLocal) {
-            Write-Host ("Backing up local DSH state to {0} ..." -f $BackupDir)
-            $bk = Backup-LocalState
-            if ($bk) { Write-Host ("Backup created: {0}" -f $bk) }
-        } else {
-            Write-Host 'No local DSH data to back up (fresh target).'
-        }
-    }
-
-    if (-not (Test-Path -LiteralPath $DshHome -PathType Container)) {
-        New-Item -ItemType Directory -Force -Path $DshHome | Out-Null
-    }
-    $homeSrc = Join-Path $Repo 'dsh-home'
-    if ($doPluginsOnly) {
-        if (-not (Test-Path -LiteralPath $homeSrc -PathType Container)) {
-            throw ("Snapshot directory missing: {0}" -f $homeSrc)
-        }
-        Write-Host ("Restoring plugin config and plugin data only -> {0}" -f $DshHome)
-        $profileSrc = Join-Path $homeSrc 'profiles'
-        if (Test-Path -LiteralPath $profileSrc -PathType Container) {
-            Write-Host 'Restoring DSH profiles (node_modules kept on this PC) ...'
-            Invoke-Robocopy -Source $profileSrc -Destination (Join-Path $DshHome 'profiles') -ExcludeDirs @('node_modules', 'cache', 'logs') -ExcludeFiles (Get-HomeExcludeFilePatterns) -Mirror
-        }
-        $coreNames = @(
-            'sessions', 'storages', 'attachments', 'skills', 'profiles',
-            'cache', 'logs', 'telemetry', 'dsh-runtimes', 'ds-harness-remote',
-            '.ds-harness-remote-migration', 'skills-management',
-            'dsh-im-connect', 'dsh-market'
-        )
-        $coreSet = @{}
-        foreach ($n in $coreNames) { $coreSet[$n.ToLowerInvariant()] = $true }
-        foreach ($d in @(Get-ChildItem -LiteralPath $homeSrc -Directory -Force -ErrorAction SilentlyContinue)) {
-            if (-not $coreSet.ContainsKey($d.Name.ToLowerInvariant())) {
-                Write-Host ("Restoring plugin data: {0}" -f $d.Name)
-                Invoke-Robocopy -Source $d.FullName -Destination (Join-Path $DshHome $d.Name) -ExcludeDirs @('node_modules') -ExcludeFiles (Get-HomeExcludeFilePatterns) -Mirror
-            }
-        }
-        foreach ($f in @('cordis.yml', 'cordis.patch.yml', 'cordis.patch.yml.backup')) {
-            $srcFile = Join-Path $homeSrc $f
-            if (Test-Path -LiteralPath $srcFile -PathType Leaf) {
-                Copy-Item -LiteralPath $srcFile -Destination (Join-Path $DshHome $f) -Force
-            }
-        }
-    } else {
-        Write-Host ("Restoring DSH_HOME snapshot -> {0}" -f $DshHome)
-        if (-not (Test-Path -LiteralPath $homeSrc -PathType Container)) {
-            throw ("Snapshot directory missing: {0}" -f $homeSrc)
-        }
-        $homeExDirs = @(Get-HomeSnapshotExcludeDirs)
-        $homeExDirs += 'node_modules'
-        if (-not $pluginsInSnapshot) {
-            # The snapshot deliberately skipped plugins: keep this PC's profile,
-            # node_modules and plugin data untouched.
-            $homeExDirs += (Join-Path $DshHome 'profiles')
-            foreach ($d in @(Get-PluginDataDirs)) { $homeExDirs += $d }
-            if ($m.PSObject.Properties.Name -contains 'skippedPluginDirs') {
-                foreach ($n in @($m.skippedPluginDirs)) {
-                    if ($n) { $homeExDirs += (Join-Path $DshHome ([string]$n)) }
+    $wsItems = @(Get-RestoreWorkspaceItems -Manifest $m -DoPluginsOnly $doPluginsOnly)
+    $mapFile = New-RestoreMapFile -Items $wsItems
+    $bk = $null
+    $completed = $false
+    try {
+        if (-not $NoBackup) {
+            $hasLocal = (Test-Path -LiteralPath $DshHome -PathType Container)
+            if (-not $hasLocal) {
+                foreach ($ws in $wsItems) {
+                    if (Test-Path -LiteralPath $ws.target -PathType Container) { $hasLocal = $true; break }
                 }
             }
-        }
-        if ($Repo.StartsWith($DshHome.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $homeExDirs += $Repo }
-        Invoke-Robocopy -Source $homeSrc -Destination $DshHome -ExcludeDirs $homeExDirs -ExcludeFiles (Get-HomeExcludeFilePatterns) -Mirror
-    }
-
-    if (-not $doPluginsOnly) {
-        foreach ($ws in @($m.workspaces)) {
-            $snapRel = ([string]$ws.snapshotDir -replace '/', '\')
-            $src = Join-Path $Repo $snapRel
-            $target = Get-WorkspaceTarget -SourcePath ([string]$ws.path) -Map $workspacePathMap
-            if (-not (Test-Path -LiteralPath $src -PathType Container)) {
-                throw ("Workspace snapshot directory missing: {0}" -f $src)
+            if ($hasLocal) {
+                Write-Host ("Backing up local DSH state to {0} ..." -f $BackupDir)
+                Write-ToolProgress 5 'Backing up local DSH state ...'
+                $bk = Backup-LocalState -Reason 'restore'
+                if ($bk) { Write-Host ("Backup created: {0}" -f $bk) }
+            } else {
+                Write-Host 'No local DSH data to back up (fresh target).'
             }
-            if (-not (Test-Path -LiteralPath $target -PathType Container)) {
-                try { New-Item -ItemType Directory -Force -Path $target | Out-Null }
-                catch { throw ("Cannot create workspace target {0}: {1}. Check that the drive exists and workspacePathMap is correct." -f $target, $_.Exception.Message) }
-            }
-            Write-Host ("Restoring workspace: {0} <- {1}" -f $target, $src)
-            $wsExDirs = @(Get-WorkspaceExcludeDirs -WorkspacePath $target)
-            Invoke-Robocopy -Source $src -Destination $target -ExcludeDirs $wsExDirs -ExcludeFiles $workspaceExcludeFiles -Mirror
         }
-    }
 
-    if ($m.dshHome -and ([string]$m.dshHome).TrimEnd('\') -ne $DshHome.TrimEnd('\')) {
-        Write-Warning ("DSH_HOME path differs from snapshot ({0} vs {1}). Workspace absolute paths may need updating; workspacePathMap helps." -f $m.dshHome, $DshHome)
+        Assert-NotCancelled
+        if (-not (Test-Path -LiteralPath $DshHome -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $DshHome | Out-Null
+        }
+        $homeSrc = Join-Path $Repo 'dsh-home'
+        if ($doPluginsOnly) {
+            if (-not (Test-Path -LiteralPath $homeSrc -PathType Container)) {
+                throw ("Snapshot directory missing: {0}" -f $homeSrc)
+            }
+            Write-ToolProgress 20 'Restoring plugin config and plugin data ...'
+            Write-Host ("Restoring plugin config and plugin data only -> {0}" -f $DshHome)
+            $profileSrc = Join-Path $homeSrc 'profiles'
+            if (Test-Path -LiteralPath $profileSrc -PathType Container) {
+                Write-Host 'Restoring DSH profiles (node_modules kept on this PC) ...'
+                Invoke-Robocopy -Source $profileSrc -Destination (Join-Path $DshHome 'profiles') -ExcludeDirs @('node_modules', 'cache', 'logs') -ExcludeFiles (Get-HomeExcludeFilePatterns) -Mirror
+            }
+            $coreNames = @(
+                'sessions', 'storages', 'attachments', 'skills', 'profiles',
+                'cache', 'logs', 'telemetry', 'dsh-runtimes', 'ds-harness-remote',
+                '.ds-harness-remote-migration', 'skills-management',
+                'dsh-im-connect', 'dsh-market'
+            )
+            $coreSet = @{}
+            foreach ($n in $coreNames) { $coreSet[$n.ToLowerInvariant()] = $true }
+            foreach ($d in @(Get-ChildItem -LiteralPath $homeSrc -Directory -Force -ErrorAction SilentlyContinue)) {
+                Assert-NotCancelled
+                if (-not $coreSet.ContainsKey($d.Name.ToLowerInvariant())) {
+                    Write-Host ("Restoring plugin data: {0}" -f $d.Name)
+                    Invoke-Robocopy -Source $d.FullName -Destination (Join-Path $DshHome $d.Name) -ExcludeDirs @('node_modules') -ExcludeFiles (Get-HomeExcludeFilePatterns) -Mirror
+                }
+            }
+            Write-ToolProgress 45 'Restoring DSH root configuration ...'
+            foreach ($f in @('cordis.yml', 'cordis.patch.yml', 'cordis.patch.yml.backup')) {
+                $srcFile = Join-Path $homeSrc $f
+                if (Test-Path -LiteralPath $srcFile -PathType Leaf) {
+                    Copy-Item -LiteralPath $srcFile -Destination (Join-Path $DshHome $f) -Force
+                }
+            }
+        } else {
+            Write-ToolProgress 20 'Restoring DSH_HOME ...'
+            Write-Host ("Restoring DSH_HOME snapshot -> {0}" -f $DshHome)
+            if (-not (Test-Path -LiteralPath $homeSrc -PathType Container)) {
+                throw ("Snapshot directory missing: {0}" -f $homeSrc)
+            }
+            $homeExDirs = @(Get-HomeSnapshotExcludeDirs)
+            $homeExDirs += 'node_modules'
+            if (-not $pluginsInSnapshot) {
+                # The snapshot deliberately skipped plugins: keep this PC's profile,
+                # node_modules and plugin data untouched.
+                $homeExDirs += (Join-Path $DshHome 'profiles')
+                foreach ($d in @(Get-PluginDataDirs)) { $homeExDirs += $d }
+                if ($m.PSObject.Properties.Name -contains 'skippedPluginDirs') {
+                    foreach ($n in @($m.skippedPluginDirs)) {
+                        if ($n) { $homeExDirs += (Join-Path $DshHome ([string]$n)) }
+                    }
+                }
+            }
+            if ($Repo.StartsWith($DshHome.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $homeExDirs += $Repo }
+            Invoke-Robocopy -Source $homeSrc -Destination $DshHome -ExcludeDirs $homeExDirs -ExcludeFiles (Get-HomeExcludeFilePatterns) -Mirror
+            Assert-NotCancelled
+
+            if ($wsItems.Count -gt 0) {
+                Write-ToolProgress 45 'Restoring workspaces ...'
+            }
+            foreach ($ws in $wsItems) {
+                Assert-NotCancelled
+                $src = Join-Path $Repo $ws.snapshotDir
+                $target = $ws.target
+                if (-not (Test-Path -LiteralPath $src -PathType Container)) {
+                    throw ("Workspace snapshot directory missing: {0}" -f $src)
+                }
+                if (-not (Test-Path -LiteralPath $target -PathType Container)) {
+                    try { New-Item -ItemType Directory -Force -Path $target | Out-Null }
+                    catch { throw ("Cannot create workspace target {0}: {1}. Check that the drive exists and workspacePathMap is correct." -f $target, $_.Exception.Message) }
+                }
+                Write-Host ("Restoring workspace: {0} <- {1}" -f $target, $src)
+                $wsExDirs = @(Get-WorkspaceExcludeDirs -WorkspacePath $target)
+                Invoke-Robocopy -Source $src -Destination $target -ExcludeDirs $wsExDirs -ExcludeFiles $workspaceExcludeFiles -Mirror
+            }
+        }
+
+        if ($mapFile) {
+            Assert-NotCancelled
+            Write-ToolProgress 85 'Updating session workspace paths ...'
+            Invoke-SessionRemap -MapFile $mapFile
+        }
+        if ($m.dshHome -and ([string]$m.dshHome).TrimEnd('\') -ne $DshHome.TrimEnd('\')) {
+            Write-Warning ("DSH_HOME path differs from snapshot ({0} vs {1}). Workspace paths were remapped only where mapping was configured." -f $m.dshHome, $DshHome)
+        }
+        $completed = $true
+    } catch {
+        $err = $_
+        if (-not $completed -and $bk -and (Test-Path -LiteralPath $bk -PathType Container)) {
+            Write-Warning ("Restore failed: {0}" -f $err.Exception.Message)
+            Write-Host 'Rolling back from the automatic pre-restore backup ...'
+            $script:SuppressCancel = $true
+            try {
+                Restore-FullBackupRaw -BkPath $bk
+                Write-Host 'Rollback complete.'
+            } catch {
+                Write-Warning ("Rollback failed: {0}. The pre-restore backup is still at: {1}" -f $_.Exception.Message, $bk)
+            } finally {
+                $script:SuppressCancel = $false
+            }
+        }
+        throw
+    } finally {
+        if ($mapFile) { Remove-Item -LiteralPath $mapFile -Force -ErrorAction SilentlyContinue }
     }
 
     Write-Host ''
@@ -1612,10 +2215,133 @@ if ($Action -eq 'restore') {
     } else {
         Write-Host 'Next steps:'
         Write-Host "  1) Re-enter DSH credentials/login if needed (credentials are not stored in snapshots)."
-        Write-Host '  2) Start DSH and verify sessions/memory/skills/automation in the same absolute workspace paths.'
+        Write-Host '  2) Start DSH and verify sessions/memory/skills/automation in the expected workspace paths.'
         Write-Host '  3) Update plugins later from the DSH plugin market.'
         Write-Host 'Note: do not run the same automation tasks on both PCs at the same time.'
     }
+    Write-ToolProgress 100 'Restore complete.'
+    return
+}
+
+# ===========================================================================
+# Action: restore-backup (restore a full pre-restore backup created by this tool)
+# ===========================================================================
+if ($Action -eq 'restore-backup') {
+    if ((Test-DshRunning) -and -not $AllowRunning) {
+        throw 'DeepSeek Harness is running. Quit it completely (including tray/background) before restoring a backup; use -AllowRunning to override.'
+    }
+    if (-not $BackupPath) {
+        throw 'restore-backup requires -BackupPath <backup directory>.'
+    }
+    $bkPath = [IO.Path]::GetFullPath($BackupPath).TrimEnd('\')
+    if (-not (Test-Path -LiteralPath $bkPath -PathType Container)) {
+        throw ("Backup directory not found: {0}" -f $bkPath)
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $bkPath 'dsh-home') -PathType Container) -and
+        -not (Test-Path -LiteralPath (Join-Path $bkPath 'workspaces') -PathType Container)) {
+        throw ("Not a full backup directory (missing dsh-home and workspaces): {0}" -f $bkPath)
+    }
+    $bkItems = @(Get-BackupWorkspaceItems -BkPath $bkPath)
+    $wsItems = @()
+    foreach ($it in $bkItems) {
+        $tgt = Get-WorkspaceTarget -SourcePath ([string]$it.source) -Map $workspacePathMap
+        $wsItems += [pscustomobject]@{
+            source = [string]$it.source
+            target = $tgt
+            snapshotDir = [string]$it.snapshotDir
+        }
+    }
+    $mapFile = New-RestoreMapFile -Items $wsItems
+    $preBk = $null
+    $completed = $false
+    try {
+        if (-not $NoBackup) {
+            $hasLocal = (Test-Path -LiteralPath $DshHome -PathType Container)
+            if (-not $hasLocal) {
+                foreach ($ws in $wsItems) {
+                    if (Test-Path -LiteralPath $ws.target -PathType Container) { $hasLocal = $true; break }
+                }
+            }
+            if ($hasLocal) {
+                Write-Host ("Backing up current local DSH state to {0} ..." -f $BackupDir)
+                Write-ToolProgress 5 'Backing up current local DSH state ...'
+                $preBk = Backup-LocalState -Reason 'restore-backup'
+                if ($preBk) { Write-Host ("Backup created: {0}" -f $preBk) }
+            } else {
+                Write-Host 'No local DSH data to back up (fresh target).'
+            }
+        }
+
+        Assert-NotCancelled
+        if (-not (Test-Path -LiteralPath $DshHome -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $DshHome | Out-Null
+        }
+        $bkHome = Join-Path $bkPath 'dsh-home'
+        if (Test-Path -LiteralPath $bkHome -PathType Container) {
+            Write-ToolProgress 20 'Restoring DSH_HOME from backup ...'
+            Write-Host ("Restoring backup DSH_HOME -> {0}" -f $DshHome)
+            $homeExDirs = @(
+                (Join-Path $DshHome 'cache'),
+                (Join-Path $DshHome 'logs'),
+                (Join-Path $DshHome 'telemetry'),
+                (Join-Path $DshHome 'dsh-runtimes'),
+                (Join-Path $DshHome 'skills-management'),
+                (Join-Path $DshHome 'dsh-market'),
+                'node_modules'
+            )
+            if ($Repo.StartsWith($DshHome.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $homeExDirs += $Repo }
+            Invoke-Robocopy -Source $bkHome -Destination $DshHome -ExcludeDirs $homeExDirs -ExcludeFiles (Get-HomeExcludeFilePatterns) -Mirror
+        } else {
+            Write-Warning 'This backup has no dsh-home directory; restoring workspaces only.'
+        }
+        Assert-NotCancelled
+        if ($wsItems.Count -gt 0) {
+            Write-ToolProgress 45 'Restoring workspaces from backup ...'
+        }
+        foreach ($ws in $wsItems) {
+            Assert-NotCancelled
+            $src = Join-Path $bkPath $ws.snapshotDir
+            if (-not (Test-Path -LiteralPath $src -PathType Container)) {
+                throw ("Workspace backup directory missing: {0}" -f $src)
+            }
+            if (-not (Test-Path -LiteralPath $ws.target -PathType Container)) {
+                try { New-Item -ItemType Directory -Force -Path $ws.target | Out-Null }
+                catch { throw ("Cannot create workspace target {0}: {1}. Check that the drive exists and workspacePathMap is correct." -f $ws.target, $_.Exception.Message) }
+            }
+            Write-Host ("Restoring backup workspace: {0} <- {1}" -f $ws.target, $src)
+            $wsExDirs = @(Get-WorkspaceExcludeDirs -WorkspacePath $ws.target)
+            Invoke-Robocopy -Source $src -Destination $ws.target -ExcludeDirs $wsExDirs -ExcludeFiles $workspaceExcludeFiles -Mirror
+        }
+        if ($mapFile) {
+            Assert-NotCancelled
+            Write-ToolProgress 85 'Updating session workspace paths ...'
+            Invoke-SessionRemap -MapFile $mapFile
+        }
+        $completed = $true
+    } catch {
+        $err = $_
+        if (-not $completed -and $preBk -and (Test-Path -LiteralPath $preBk -PathType Container)) {
+            Write-Warning ("Backup restore failed: {0}" -f $err.Exception.Message)
+            Write-Host 'Rolling back from the automatic pre-restore backup ...'
+            $script:SuppressCancel = $true
+            try {
+                Restore-FullBackupRaw -BkPath $preBk
+                Write-Host 'Rollback complete.'
+            } catch {
+                Write-Warning ("Rollback failed: {0}. The pre-restore backup is still at: {1}" -f $_.Exception.Message, $preBk)
+            } finally {
+                $script:SuppressCancel = $false
+            }
+        }
+        throw
+    } finally {
+        if ($mapFile) { Remove-Item -LiteralPath $mapFile -Force -ErrorAction SilentlyContinue }
+    }
+
+    Write-Host ''
+    Write-Host 'Backup restore complete. Cache/logs/runtimes are never restored; node_modules is kept.'
+    Write-Host 'Start DSH and verify sessions/memory/skills/automation. Install or update plugins from the DSH plugin market.'
+    Write-ToolProgress 100 'Backup restore complete.'
     return
 }
 
