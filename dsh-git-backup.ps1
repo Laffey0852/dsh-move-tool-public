@@ -261,12 +261,130 @@ function Write-Utf8NoBom {
     [IO.File]::WriteAllText($Path, $Text, $enc)
 }
 
+function Get-LongPath {
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return $Path }
+    if ($Path.StartsWith('\\?\')) { return $Path }
+    if ($Path.StartsWith('\\')) { return ('\\?\UNC\' + $Path.Substring(2)) }
+    if ($Path -match '^[A-Za-z]:[\\/]') { return ('\\?\' + $Path) }
+    return $Path
+}
+
+function Get-NormalPath {
+    param([string]$Path)
+    if ($Path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return ('\\' + $Path.Substring(8)) }
+    if ($Path.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) { return $Path.Substring(4) }
+    return $Path
+}
+
+function Get-FilesUnderRootInfo {
+    param([string]$Root, [string[]]$ExcludeDirs = @(), [string[]]$ExcludeFiles = @())
+    $result = New-Object System.Collections.ArrayList
+    if (-not [IO.Directory]::Exists((Get-LongPath $Root))) { return @() }
+    $exFull = @{}
+    $exNames = @{}
+    foreach ($d in @($ExcludeDirs)) {
+        if (-not $d) { continue }
+        $dn = ([string]$d).TrimEnd('\')
+        if ($dn -match '^[A-Za-z]:\\' -or $dn.StartsWith('\\')) { $exFull[$dn.ToLowerInvariant()] = $true }
+        else { $exNames[$dn.ToLowerInvariant()] = $true }
+    }
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($rootFull)
+    while ($stack.Count -gt 0) {
+        $dir = [string]$stack.Pop()
+        $longDir = Get-LongPath $dir
+        $dirs = @()
+        $files = @()
+        try { $dirs = [IO.Directory]::GetDirectories($longDir) } catch { }
+        try { $files = [IO.Directory]::GetFiles($longDir) } catch { }
+        foreach ($longSub in $dirs) {
+            $sub = Get-NormalPath $longSub
+            try {
+                $attrs = [IO.File]::GetAttributes($longSub)
+                if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            } catch { continue }
+            $subFull = $sub.TrimEnd('\')
+            $name = [IO.Path]::GetFileName($subFull)
+            if ($exFull.ContainsKey($subFull.ToLowerInvariant())) { continue }
+            if ($exNames.ContainsKey($name.ToLowerInvariant())) { continue }
+            $stack.Push($subFull)
+        }
+        foreach ($longFile in $files) {
+            $full = (Get-NormalPath $longFile).TrimEnd('\')
+            $name = [IO.Path]::GetFileName($full)
+            if (Test-ExcludedFileName -Name $name -Patterns $ExcludeFiles) { continue }
+            $len = 0
+            try { $len = (New-Object System.IO.FileInfo($longFile)).Length } catch { continue }
+            [void]$result.Add([pscustomobject]@{ FullName = $full; Length = [long]$len; Name = $name })
+        }
+    }
+    return @($result)
+}
+
+function Remove-PathLong {
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return }
+    $longPath = Get-LongPath $Path
+    if ([IO.File]::Exists($longPath)) { [IO.File]::Delete($longPath); return }
+    if (-not [IO.Directory]::Exists($longPath)) { return }
+    foreach ($f in @(Get-FilesUnderRootInfo -Root $Path)) {
+        try { [IO.File]::Delete((Get-LongPath $f.FullName)) } catch { }
+    }
+    $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $stack = New-Object System.Collections.Stack
+    $order = New-Object System.Collections.ArrayList
+    $stack.Push($rootFull)
+    while ($stack.Count -gt 0) {
+        $d = [string]$stack.Pop()
+        [void]$order.Add($d)
+        try {
+            foreach ($sub in [IO.Directory]::GetDirectories((Get-LongPath $d))) {
+                try {
+                    $attrs = [IO.File]::GetAttributes($sub)
+                    if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                } catch { continue }
+                $stack.Push((Get-NormalPath $sub))
+            }
+        } catch { }
+    }
+    for ($i = $order.Count - 1; $i -ge 0; $i--) {
+        try { [IO.Directory]::Delete((Get-LongPath ([string]$order[$i]))) } catch { }
+    }
+}
+
+function New-FolderZipLong {
+    param([string]$SourceDir, [string]$ZipPath, [string]$TopName)
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if ([IO.File]::Exists((Get-LongPath $ZipPath))) { [IO.File]::Delete((Get-LongPath $ZipPath)) }
+    $srcRoot = [IO.Path]::GetFullPath($SourceDir).TrimEnd('\')
+    $top = $TopName.Trim('/')
+    $fs = [IO.File]::Open((Get-LongPath $ZipPath), [IO.FileMode]::CreateNew)
+    try {
+        $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+        try {
+            foreach ($f in @(Get-FilesUnderRootInfo -Root $SourceDir)) {
+                $rel = $f.FullName.Substring($srcRoot.Length).TrimStart('\').Replace('\', '/')
+                $entryName = "$top/$rel"
+                $entry = $zip.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+                $out = $entry.Open()
+                try {
+                    $in = [IO.File]::Open((Get-LongPath $f.FullName), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                    try { $in.CopyTo($out) } finally { $in.Dispose() }
+                } finally { $out.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    } finally { $fs.Dispose() }
+}
+
 function Get-Sha256 {
     param([string]$Path)
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $fs = $null
     try {
-        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $fs = [System.IO.File]::Open((Get-LongPath $Path), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         $bytes = $sha.ComputeHash($fs)
         return ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
     } finally {
@@ -426,24 +544,34 @@ function Resolve-ToolNode {
     $candidates = @()
     $cmd = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd -and $cmd.Source) { $candidates += $cmd.Source }
-    if ($env:DSH_NODE_EXECUTABLE) { $candidates += $env:DSH_NODE_EXECUTABLE }
-    if ($env:DSH_INSTALL_DIR) {
-        $candidates += (Join-Path $env:DSH_INSTALL_DIR 'resources\runtime\primary-runtime\dependencies\node\bin\node.exe')
-    }
     if ($env:DSH_HOME) {
         $candidates += (Join-Path $env:DSH_HOME 'dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe')
     }
     if ($DshHome) {
         $candidates += (Join-Path $DshHome 'dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe')
     }
+    if ($env:DSH_INSTALL_DIR) {
+        $p = $env:DSH_INSTALL_DIR
+        for ($i = 0; $i -lt 8 -and $p; $i++) {
+            $candidates += (Join-Path $p 'resources\runtime\primary-runtime\dependencies\node\bin\node.exe')
+            $p = Split-Path -Parent $p
+        }
+    }
     if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'nodejs\node.exe') }
     $dshExe = Resolve-DshCli
     if ($dshExe) {
         $installRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $dshExe)))
+        if ($dshExe -match '^(.*?)\\resources\\runtime\\cli\\bin\\dsh\.cmd$') {
+            $installRoot = $Matches[1]
+        }
         if ($installRoot) {
             $candidates += (Join-Path $installRoot 'resources\runtime\primary-runtime\dependencies\node\bin\node.exe')
         }
     }
+    # Prefer a real stand-alone node.exe. The DSH desktop executable can be
+    # used as Electron-as-Node only as a last resort: under some launchers it
+    # exits 0 without running the script, which would silently skip remap.
+    if ($env:DSH_NODE_EXECUTABLE) { $candidates += $env:DSH_NODE_EXECUTABLE }
     foreach ($c in $candidates) {
         if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) {
             $leaf = [IO.Path]::GetFileName($c)
@@ -757,9 +885,9 @@ function Get-SnapshotFiles {
     $list = New-Object System.Collections.ArrayList
     foreach ($rootName in @('dsh-home', 'workspaces')) {
         $rootPath = Join-Path $Repo $rootName
-        if (-not (Test-Path -LiteralPath $rootPath -PathType Container)) { continue }
-        $rootFull = [IO.Path]::GetFullPath($rootPath)
-        foreach ($f in (Get-ChildItem -LiteralPath $rootPath -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        if (-not [IO.Directory]::Exists((Get-LongPath $rootPath))) { continue }
+        $rootFull = [IO.Path]::GetFullPath($rootPath).TrimEnd('\')
+        foreach ($f in @(Get-FilesUnderRootInfo -Root $rootPath)) {
             $rel = $f.FullName.Substring($rootFull.Length + 1) -replace '\\', '/'
             $entry = [pscustomobject]@{
                 path   = ($rootName + '/' + $rel)
@@ -943,12 +1071,13 @@ function Assert-RepoIntegrity {
     foreach ($f in @($Manifest.files)) {
         $rel = [string]$f.path
         $repoFile = Join-Path $Repo ($rel -replace '/', '\')
-        if (-not (Test-Path -LiteralPath $repoFile -PathType Leaf)) {
+        $longRepoFile = Get-LongPath $repoFile
+        if (-not [IO.File]::Exists($longRepoFile)) {
             [void]$missing.Add($rel)
             continue
         }
-        $item = Get-Item -LiteralPath $repoFile -Force
-        if ([long]$item.Length -ne [long]$f.size) { [void]$bad.Add($rel); continue }
+        try { $len = [long](New-Object System.IO.FileInfo($longRepoFile)).Length } catch { [void]$bad.Add($rel); continue }
+        if ($len -ne [long]$f.size) { [void]$bad.Add($rel); continue }
         $hash = Get-Sha256 -Path $repoFile
         if ($hash -ne ([string]$f.sha256).ToLowerInvariant()) { [void]$bad.Add($rel) }
     }
@@ -964,8 +1093,8 @@ function Assert-SnapshotFileSizes {
     $warn = New-Object System.Collections.ArrayList
     foreach ($rootName in @('dsh-home', 'workspaces')) {
         $rootPath = Join-Path $Repo $rootName
-        if (-not (Test-Path -LiteralPath $rootPath -PathType Container)) { continue }
-        foreach ($f in (Get-ChildItem -LiteralPath $rootPath -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        if (-not [IO.Directory]::Exists((Get-LongPath $rootPath))) { continue }
+        foreach ($f in @(Get-FilesUnderRootInfo -Root $rootPath)) {
             $mb = $f.Length / 1MB
             if ($mb -ge 95) { [void]$large.Add(("  {0} ({1:N1} MB)" -f $f.FullName, $mb)) }
             elseif ($mb -ge 45) { [void]$warn.Add(("  {0} ({1:N1} MB)" -f $f.FullName, $mb)) }
@@ -1003,12 +1132,12 @@ function Get-SnapshotSecretFindings {
     $genericLimit = 30
     foreach ($rootName in @('dsh-home', 'workspaces')) {
         $rootPath = Join-Path $Repo $rootName
-        if (-not (Test-Path -LiteralPath $rootPath -PathType Container)) { continue }
-        foreach ($file in (Get-ChildItem -LiteralPath $rootPath -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        if (-not [IO.Directory]::Exists((Get-LongPath $rootPath))) { continue }
+        foreach ($file in @(Get-FilesUnderRootInfo -Root $rootPath)) {
             $fs = $null
             $reader = $null
             try {
-                $fs = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                $fs = [System.IO.File]::Open((Get-LongPath $file.FullName), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
                 $buf = New-Object byte[] 8192
                 $n = $fs.Read($buf, 0, $buf.Length)
                 $isBinary = $false
@@ -1101,7 +1230,7 @@ function Backup-LocalState {
         Write-Utf8NoBom -Path (Join-Path $dest 'backup-info.json') -Text ($info | ConvertTo-Json -Depth 6)
     } catch {
         try {
-            if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $dest) { Remove-PathLong $dest }
         } catch { }
         throw
     }
@@ -1110,7 +1239,7 @@ function Backup-LocalState {
         (Test-Path -LiteralPath (Join-Path $_.FullName 'backup-info.json') -PathType Leaf)
     } | Sort-Object Name -Descending)
     $backups | Select-Object -Skip 3 | ForEach-Object {
-        Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-PathLong $_.FullName
     }
     return $dest
 }
@@ -1154,18 +1283,18 @@ function Write-LocalSnapshot {
         # Plugin-only snapshots must not keep stale core data or workspaces
         # from an earlier full snapshot in the same destination folder.
         if (Test-Path -LiteralPath $destHome) {
-            Remove-Item -LiteralPath $destHome -Recurse -Force
+            Remove-PathLong $destHome
         }
         $destWs = Join-Path $Repo 'workspaces'
         if (Test-Path -LiteralPath $destWs) {
-            Remove-Item -LiteralPath $destWs -Recurse -Force
+            Remove-PathLong $destWs
         }
     } elseif ($SkipPluginsSnapshot) {
         if (Test-Path -LiteralPath $destHome -PathType Container) {
             $keep = @('sessions', 'storages', 'attachments', 'skills')
             foreach ($d in @(Get-ChildItem -LiteralPath $destHome -Directory -Force -ErrorAction SilentlyContinue)) {
                 if (-not ($keep -contains $d.Name)) {
-                    Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                    Remove-PathLong $d.FullName
                 }
             }
         }
@@ -1326,6 +1455,14 @@ function Get-RestoreWorkspaceItems {
             snapshotDir = ([string]$ws.snapshotDir -replace '/', '\')
         }
     }
+    $seenTargets = @{}
+    foreach ($it in @($items)) {
+        $tk = ([string]$it.target).TrimEnd('\').ToLowerInvariant()
+        if ($seenTargets.ContainsKey($tk)) {
+            throw ("Workspace mapping conflict: source workspaces '{0}' and '{1}' both map to target '{2}'. Each source workspace needs its own target path. To merge conversations into one workspace, restore to separate paths and use conversation import instead." -f $seenTargets[$tk], $it.source, $it.target)
+        }
+        $seenTargets[$tk] = [string]$it.source
+    }
     return @($items)
 }
 
@@ -1393,34 +1530,8 @@ function Test-ExcludedFileName {
 
 function Get-FilesUnderRoot {
     param([string]$Root, [string[]]$ExcludeDirs = @(), [string[]]$ExcludeFiles = @())
-    $result = New-Object System.Collections.ArrayList
-    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return @() }
-    $exFull = @{}
-    $exNames = @{}
-    foreach ($d in @($ExcludeDirs)) {
-        if (-not $d) { continue }
-        $dn = ([string]$d).TrimEnd('\')
-        if (Test-AbsoluteWinPath $dn) { $exFull[$dn.ToLowerInvariant()] = $true }
-        else { $exNames[$dn.ToLowerInvariant()] = $true }
-    }
-    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
-    $stack = New-Object System.Collections.Stack
-    $stack.Push($rootFull)
-    while ($stack.Count -gt 0) {
-        $dir = [string]$stack.Pop()
-        foreach ($d in @(Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue)) {
-            try { if (($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue } } catch { }
-            $df = $d.FullName.TrimEnd('\')
-            if ($exFull.ContainsKey($df.ToLowerInvariant())) { continue }
-            if ($exNames.ContainsKey($d.Name.ToLowerInvariant())) { continue }
-            $stack.Push($df)
-        }
-        foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction SilentlyContinue)) {
-            if (Test-ExcludedFileName -Name $f.Name -Patterns $ExcludeFiles) { continue }
-            [void]$result.Add($f.FullName)
-        }
-    }
-    return @($result)
+    $files = @(Get-FilesUnderRootInfo -Root $Root -ExcludeDirs $ExcludeDirs -ExcludeFiles $ExcludeFiles)
+    return @($files | ForEach-Object { $_.FullName })
 }
 
 function Get-RestorePreview {
@@ -1476,13 +1587,17 @@ function Get-RestorePreview {
     foreach ($f in $scopeFiles) {
         $target = Resolve-LocalTargetForFile -RepoRelPath ([string]$f.path) -Manifest $Manifest
         if (-not $target) { continue }
-        $expected[[IO.Path]::GetFullPath($target).ToLowerInvariant()] = $true
+        $expected[$target.TrimEnd('\').ToLowerInvariant()] = $true
         $need = 'create'
-        if (Test-Path -LiteralPath $target -PathType Leaf) {
-            $item = Get-Item -LiteralPath $target -Force
+        $longTarget = Get-LongPath $target
+        if ([IO.File]::Exists($longTarget)) {
             $same = $false
-            if ([long]$item.Length -eq [long]$f.size) {
-                $same = ((Get-Sha256 -Path $target) -eq ([string]$f.sha256).ToLowerInvariant())
+            try {
+                if ([long](New-Object System.IO.FileInfo($longTarget)).Length -eq [long]$f.size) {
+                    $same = ((Get-Sha256 -Path $target) -eq ([string]$f.sha256).ToLowerInvariant())
+                }
+            } catch {
+                $same = $false
             }
             $need = if ($same) { 'same' } else { 'overwrite' }
         }
@@ -1545,7 +1660,7 @@ function Get-RestorePreview {
     }
 
     foreach ($sr in $scanRoots) {
-        if (-not (Test-Path -LiteralPath $sr.Root -PathType Container)) { continue }
+        if (-not [IO.Directory]::Exists((Get-LongPath ([string]$sr.Root)))) { continue }
         $rootFull = [IO.Path]::GetFullPath([string]$sr.Root).TrimEnd('\')
         foreach ($f in @(Get-FilesUnderRoot -Root $rootFull -ExcludeDirs $sr.ExDirs -ExcludeFiles $sr.ExFiles)) {
             $key = $f.ToLowerInvariant()
@@ -1811,20 +1926,12 @@ if ($Action -eq 'export') {
         Add-Type -AssemblyName System.IO.Compression
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zipRootName = Split-Path -Leaf $outFull
-        $zipArchive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
-        try {
-            foreach ($f in @(Get-ChildItem -LiteralPath $Repo -Recurse -File -Force)) {
-                $rel = $f.FullName.Substring($Repo.Length).TrimStart('\').Replace('\', '/')
-                $entry = $zipRootName + '/' + $rel
-                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zipArchive, $f.FullName, $entry)
-            }
-        } finally {
-            $zipArchive.Dispose()
-        }
+        New-FolderZipLong -SourceDir $Repo -ZipPath $zipPath -TopName $zipRootName
         Write-Host ("ZIP created: {0} (top folder: {1})" -f $zipPath, $zipRootName)
         if (-not $KeepFolder) {
             try {
-                Remove-Item -LiteralPath $Repo -Recurse -Force -ErrorAction Stop
+                Remove-PathLong $Repo
+                if ([IO.Directory]::Exists((Get-LongPath $Repo))) { throw ("Could not fully remove snapshot folder: {0}" -f $Repo) }
                 Write-Host ("Snapshot folder removed after zipping: {0}" -f $Repo)
             } catch {
                 Write-Warning ("ZIP was created, but the snapshot folder could not be removed: {0}" -f $_.Exception.Message)

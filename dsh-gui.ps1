@@ -159,6 +159,89 @@ function Remove-RunDirIfEmpty {
     } catch { }
 }
 
+function Get-LongPath {
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return $Path }
+    if ($Path.StartsWith('\\?\')) { return $Path }
+    if ($Path.StartsWith('\\')) { return ('\\?\UNC\' + $Path.Substring(2)) }
+    if ($Path -match '^[A-Za-z]:[\\/]') { return ('\\?\' + $Path) }
+    return $Path
+}
+
+function Get-NormalPath {
+    param([string]$Path)
+    if ($Path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return ('\\' + $Path.Substring(8)) }
+    if ($Path.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) { return $Path.Substring(4) }
+    return $Path
+}
+
+function Remove-PathLong {
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return }
+    $longPath = Get-LongPath $Path
+    if ([IO.File]::Exists($longPath)) { [IO.File]::Delete($longPath); return }
+    if (-not [IO.Directory]::Exists($longPath)) { return }
+    $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $stack = New-Object System.Collections.Stack
+    $order = New-Object System.Collections.ArrayList
+    $stack.Push($rootFull)
+    while ($stack.Count -gt 0) {
+        $d = [string]$stack.Pop()
+        [void]$order.Add($d)
+        $dirs = @()
+        $files = @()
+        try { $dirs = [IO.Directory]::GetDirectories((Get-LongPath $d)) } catch { }
+        try { $files = [IO.Directory]::GetFiles((Get-LongPath $d)) } catch { }
+        foreach ($lf in $files) {
+            try { [IO.File]::Delete($lf) } catch { }
+        }
+        foreach ($sub in $dirs) {
+            try {
+                $attrs = [IO.File]::GetAttributes($sub)
+                if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            } catch { continue }
+            $stack.Push((Get-NormalPath $sub))
+        }
+    }
+    for ($i = $order.Count - 1; $i -ge 0; $i--) {
+        try { [IO.Directory]::Delete((Get-LongPath ([string]$order[$i]))) } catch { }
+    }
+}
+
+function Expand-ZipToDirectoryLong {
+    param([string]$ZipPath, [string]$Destination)
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $destRoot = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
+    [void][IO.Directory]::CreateDirectory((Get-LongPath $destRoot))
+    $fs = [IO.File]::OpenRead((Get-LongPath $ZipPath))
+    try {
+        $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
+        try {
+            foreach ($entry in $zip.Entries) {
+                $rel = $entry.FullName.Replace('/', '\')
+                if (-not $rel) { continue }
+                if ([IO.Path]::IsPathRooted($rel) -or $rel -match '(^|\\)\.\.(\\|$)') {
+                    throw ("ZIP 包含不安全的路径：{0}" -f $entry.FullName)
+                }
+                $target = Join-Path $destRoot $rel
+                if ($target -notlike ($destRoot + '\*')) { throw ("ZIP 包含不安全的路径：{0}" -f $entry.FullName) }
+                if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {
+                    [void][IO.Directory]::CreateDirectory((Get-LongPath $target))
+                    continue
+                }
+                $parent = Split-Path -Parent $target
+                if ($parent) { [void][IO.Directory]::CreateDirectory((Get-LongPath $parent)) }
+                $in = $entry.Open()
+                try {
+                    $out = [IO.File]::Open((Get-LongPath $target), [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                    try { $in.CopyTo($out) } finally { $out.Dispose() }
+                } finally { $in.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    } finally { $fs.Dispose() }
+}
+
 function Read-FileTextUtf8Shared {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return '' }
@@ -767,7 +850,7 @@ function Show-PathMapDialog {
     $dlg.ShowInTaskbar = $false
     $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
     $dlg.Controls.Add((New-Label ('当前 DSH_HOME（还原目标数据目录）: ' + $DshHome) 16 12 828 22))
-    $dlg.Controls.Add((New-Label '请为每个源工作区填写目标绝对路径（可点「浏览...」选择文件夹）。只需填目标路径；默认已填入配置的工作区映射，否则与源路径相同；目标目录不存在时会自动创建。' 16 38 828 38))
+    $dlg.Controls.Add((New-Label '请为每个源工作区填写目标绝对路径（可点「浏览...」选择文件夹）。默认已填入配置的工作区映射，否则与源路径相同；目标目录不存在时会自动创建。多个源工作区不能使用同一个目标路径。' 16 38 828 38))
     $panel = New-Object System.Windows.Forms.Panel
     $panel.Location = New-Object System.Drawing.Point -ArgumentList @(16, 82)
     $panel.Size = New-Object System.Drawing.Size -ArgumentList @(828, 408)
@@ -864,8 +947,8 @@ function Show-PathMapDialog {
         if ($dupTargets.Count -gt 0) {
             $dupText = ''
             foreach ($d in $dupTargets) { $dupText += ('  ' + [string]$d + "`n") }
-            $r = [System.Windows.Forms.MessageBox]::Show(("以下目标路径被多个源工作区使用：`n`n" + $dupText + "`n继续还原可能导致工作区数据互相覆盖。是否仍要继续？"), '工作区路径映射 - 目标重复', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
-            if ($r -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            [void][System.Windows.Forms.MessageBox]::Show(("以下目标路径被多个源工作区使用：`n`n" + $dupText + "`n已取消：每个源工作区必须填写不同的目标路径。`n如需把多个工作区的对话合并到一个工作区，请分别还原到独立目录，再用「对话导入」页导入需要的对话。"), '工作区路径映射 - 目标重复', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            return
         }
         $script:pathMapDialogResult = $map
         if ($null -ne $dlgLocal) { $dlgLocal.DialogResult = [System.Windows.Forms.DialogResult]::OK }
@@ -2173,7 +2256,7 @@ $script:btnRestoreZip.Add_Click({
     try {
         [void][System.IO.Directory]::CreateDirectory($tmp)
         Add-Log ("正在解压 ZIP: " + $zip + "`r`n")
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp)
+        Expand-ZipToDirectoryLong -ZipPath $zip -Destination $tmp
         $root = Find-SnapshotRoot $tmp
         if (-not $root) {
             [void][System.Windows.Forms.MessageBox]::Show('ZIP 里找不到 manifest.json，不像是有效的 DSH 快照。', 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
@@ -2184,7 +2267,7 @@ $script:btnRestoreZip.Add_Click({
         Add-Log ("解压失败：" + $_.Exception.Message + "`r`n")
         [void][System.Windows.Forms.MessageBox]::Show(("解压 ZIP 失败：" + $_.Exception.Message), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     } finally {
-        try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+        try { Remove-PathLong $tmp } catch { }
         Remove-RunDirIfEmpty $runDir
     }
 })

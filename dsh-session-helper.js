@@ -672,6 +672,74 @@ function applyHeaderRewrite(header, manifestId, targetCwd, newId, idMap) {
   }
 }
 
+function rewriteSessionRefsInEvent(event, idMap) {
+  if (!event || typeof event !== 'object' || !event.data || typeof event.data !== 'object') return;
+  const mapId = (value) => {
+    if (typeof value !== 'string') return value;
+    const mapped = idMap.get(value);
+    return mapped === undefined ? value : mapped;
+  };
+  const d = event.data;
+  switch (event.type) {
+    case 'session-log-deepseek/delivery-accepted':
+      if (typeof d.sessionId === 'string') d.sessionId = mapId(d.sessionId);
+      break;
+    case 'job/registered':
+    case 'job/settled':
+      if (typeof d.owner === 'string') d.owner = mapId(d.owner);
+      break;
+    case 'team/member':
+      if (typeof d.teamId === 'string') d.teamId = mapId(d.teamId);
+      if (d.member && typeof d.member === 'object' && typeof d.member.id === 'string') d.member.id = mapId(d.member.id);
+      break;
+    case 'team/message/queued':
+      if (typeof d.teamId === 'string') d.teamId = mapId(d.teamId);
+      if (d.message && typeof d.message === 'object') {
+        if (typeof d.message.senderId === 'string') d.message.senderId = mapId(d.message.senderId);
+        if (typeof d.message.targetId === 'string') d.message.targetId = mapId(d.message.targetId);
+      }
+      break;
+    case 'team/message/delivered':
+      if (typeof d.teamId === 'string') d.teamId = mapId(d.teamId);
+      if (typeof d.targetId === 'string') d.targetId = mapId(d.targetId);
+      break;
+    case 'agent/inbox/spliced':
+      if (Array.isArray(d.inserted)) {
+        for (const message of d.inserted) {
+          const source = message && typeof message === 'object' ? message.source : null;
+          if (source && typeof source === 'object' && typeof source.teamId === 'string') {
+            source.teamId = mapId(source.teamId);
+          }
+        }
+      }
+      break;
+    case 'user/message':
+      if (d.source && typeof d.source === 'object' && typeof d.source.teamId === 'string') {
+        d.source.teamId = mapId(d.source.teamId);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+function rewriteEventLines(text, idMap) {
+  if (text.length === 0) return text;
+  const trailingNewline = text.endsWith('\n');
+  const lines = text.split('\n');
+  if (trailingNewline) lines.pop();
+  const out = new Array(lines.length);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.length === 0) { out[i] = line; continue; }
+    let event;
+    try { event = JSON.parse(line); } catch { fail('session event line is not valid JSON at index ' + i); }
+    if (event && typeof event === 'object') rewriteSessionRefsInEvent(event, idMap);
+    out[i] = JSON.stringify(event);
+  }
+  return out.join('\n') + (trailingNewline ? '\n' : '');
+}
+
 function rewriteHeaderInLog(buf, targetCwd, manifestId, newId, idMap) {
   if (isZstdBuffer(buf)) {
     const frames = scanZstdFrames(buf);
@@ -683,6 +751,15 @@ function rewriteHeaderInLog(buf, targetCwd, manifestId, newId, idMap) {
     applyHeaderRewrite(header, manifestId, targetCwd, newId || null, idMap || null);
     const newHeader = JSON.stringify(header) + '\n';
     const newFrame = compressHeaderFrame(newHeader);
+    if (idMap) {
+      let eventsText = '';
+      for (let i = 1; i < frames.length; i++) {
+        eventsText += zlib.zstdDecompressSync(buf.subarray(frames[i].start, frames[i].end)).toString('utf8');
+      }
+      if (eventsText.length === 0) return newFrame;
+      const rewrittenEvents = rewriteEventLines(eventsText, idMap);
+      return Buffer.concat([newFrame, compressHeaderFrame(rewrittenEvents)]);
+    }
     return Buffer.concat([newFrame, buf.subarray(frames[0].end)]);
   }
   const nl = buf.indexOf(0x0a);
@@ -690,7 +767,9 @@ function rewriteHeaderInLog(buf, targetCwd, manifestId, newId, idMap) {
   let header;
   try { header = JSON.parse(buf.subarray(0, nl).toString('utf8')); } catch { fail('session header is not JSON'); }
   applyHeaderRewrite(header, manifestId, targetCwd, newId || null, idMap || null);
-  return Buffer.from(JSON.stringify(header) + '\n' + buf.subarray(nl + 1).toString('utf8'), 'utf8');
+  let rest = buf.subarray(nl + 1).toString('utf8');
+  if (idMap) rest = rewriteEventLines(rest, idMap);
+  return Buffer.from(JSON.stringify(header) + '\n' + rest, 'utf8');
 }
 
 function copyDirToBackup(src, dest) {

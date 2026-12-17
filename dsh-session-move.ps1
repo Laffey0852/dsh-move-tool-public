@@ -97,6 +97,141 @@ function Get-RunTempDir {
     throw '找不到可写的临时目录。'
 }
 
+function Get-LongPath {
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return $Path }
+    if ($Path.StartsWith('\\?\')) { return $Path }
+    if ($Path.StartsWith('\\')) { return ('\\?\UNC\' + $Path.Substring(2)) }
+    if ($Path -match '^[A-Za-z]:[\\/]') { return ('\\?\' + $Path) }
+    return $Path
+}
+
+function Get-NormalPath {
+    param([string]$Path)
+    if ($Path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return ('\\' + $Path.Substring(8)) }
+    if ($Path.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) { return $Path.Substring(4) }
+    return $Path
+}
+
+function Get-AllFilesLong {
+    param([string]$Root)
+    $result = New-Object System.Collections.ArrayList
+    if (-not [IO.Directory]::Exists((Get-LongPath $Root))) { return @() }
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($rootFull)
+    while ($stack.Count -gt 0) {
+        $dir = [string]$stack.Pop()
+        $dirs = @()
+        $files = @()
+        try { $dirs = [IO.Directory]::GetDirectories((Get-LongPath $dir)) } catch { }
+        try { $files = [IO.Directory]::GetFiles((Get-LongPath $dir)) } catch { }
+        foreach ($sub in $dirs) {
+            try {
+                $attrs = [IO.File]::GetAttributes($sub)
+                if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            } catch { continue }
+            $stack.Push((Get-NormalPath $sub))
+        }
+        foreach ($lf in $files) {
+            $full = (Get-NormalPath $lf).TrimEnd('\')
+            $len = 0
+            try { $len = (New-Object System.IO.FileInfo($lf)).Length } catch { continue }
+            [void]$result.Add([pscustomobject]@{ FullName = $full; Length = [long]$len; Name = [IO.Path]::GetFileName($full) })
+        }
+    }
+    return @($result)
+}
+
+function Remove-PathLong {
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return }
+    $longPath = Get-LongPath $Path
+    if ([IO.File]::Exists($longPath)) { [IO.File]::Delete($longPath); return }
+    if (-not [IO.Directory]::Exists($longPath)) { return }
+    foreach ($f in @(Get-AllFilesLong -Root $Path)) {
+        try { [IO.File]::Delete((Get-LongPath $f.FullName)) } catch { }
+    }
+    $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $stack = New-Object System.Collections.Stack
+    $order = New-Object System.Collections.ArrayList
+    $stack.Push($rootFull)
+    while ($stack.Count -gt 0) {
+        $d = [string]$stack.Pop()
+        [void]$order.Add($d)
+        try {
+            foreach ($sub in [IO.Directory]::GetDirectories((Get-LongPath $d))) {
+                try {
+                    $attrs = [IO.File]::GetAttributes($sub)
+                    if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                } catch { continue }
+                $stack.Push((Get-NormalPath $sub))
+            }
+        } catch { }
+    }
+    for ($i = $order.Count - 1; $i -ge 0; $i--) {
+        try { [IO.Directory]::Delete((Get-LongPath ([string]$order[$i]))) } catch { }
+    }
+}
+
+function Expand-ZipToDirectoryLong {
+    param([string]$ZipPath, [string]$Destination)
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $destRoot = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
+    [void][IO.Directory]::CreateDirectory((Get-LongPath $destRoot))
+    $fs = [IO.File]::OpenRead((Get-LongPath $ZipPath))
+    try {
+        $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
+        try {
+            foreach ($entry in $zip.Entries) {
+                $rel = $entry.FullName.Replace('/', '\')
+                if (-not $rel) { continue }
+                if ([IO.Path]::IsPathRooted($rel) -or $rel -match '(^|\\)\.\.(\\|$)') {
+                    throw ("ZIP 包含不安全的路径：{0}" -f $entry.FullName)
+                }
+                $target = Join-Path $destRoot $rel
+                if ($target -notlike ($destRoot + '\*')) { throw ("ZIP 包含不安全的路径：{0}" -f $entry.FullName) }
+                if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {
+                    [void][IO.Directory]::CreateDirectory((Get-LongPath $target))
+                    continue
+                }
+                $parent = Split-Path -Parent $target
+                if ($parent) { [void][IO.Directory]::CreateDirectory((Get-LongPath $parent)) }
+                $in = $entry.Open()
+                try {
+                    $out = [IO.File]::Open((Get-LongPath $target), [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                    try { $in.CopyTo($out) } finally { $out.Dispose() }
+                } finally { $in.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    } finally { $fs.Dispose() }
+}
+
+function New-FolderZipLong {
+    param([string]$SourceDir, [string]$ZipPath, [string]$TopName)
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if ([IO.File]::Exists((Get-LongPath $ZipPath))) { [IO.File]::Delete((Get-LongPath $ZipPath)) }
+    $srcRoot = [IO.Path]::GetFullPath($SourceDir).TrimEnd('\')
+    $top = $TopName.Trim('/')
+    $fs = [IO.File]::Open((Get-LongPath $ZipPath), [IO.FileMode]::CreateNew)
+    try {
+        $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+        try {
+            foreach ($f in @(Get-AllFilesLong -Root $SourceDir)) {
+                $rel = $f.FullName.Substring($srcRoot.Length).TrimStart('\').Replace('\', '/')
+                $entry = $zip.CreateEntry(("$top/$rel"), [System.IO.Compression.CompressionLevel]::Optimal)
+                $out = $entry.Open()
+                try {
+                    $in = [IO.File]::Open((Get-LongPath $f.FullName), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                    try { $in.CopyTo($out) } finally { $in.Dispose() }
+                } finally { $out.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    } finally { $fs.Dispose() }
+}
+
 function Test-NodeExecutable {
     param([string]$Path, [bool]$IsElectron)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
@@ -280,28 +415,7 @@ function Format-SessionSize {
 
 function New-FolderZip {
     param([string]$SourceDir, [string]$ZipPath, [string]$TopName)
-    Add-Type -AssemblyName System.IO.Compression
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
-    $srcRoot = [IO.Path]::GetFullPath($SourceDir).TrimEnd('\')
-    $top = $TopName.Trim('/')
-    $fs = [IO.File]::Open($ZipPath, [IO.FileMode]::CreateNew)
-    try {
-        $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
-        try {
-            $files = @(Get-ChildItem -LiteralPath $SourceDir -Recurse -File)
-            foreach ($f in $files) {
-                $rel = $f.FullName.Substring($srcRoot.Length).TrimStart('\').Replace('\', '/')
-                $entryName = "$top/$rel"
-                $entry = $zip.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
-                $out = $entry.Open()
-                try {
-                    $in = [IO.File]::OpenRead($f.FullName)
-                    try { $in.CopyTo($out) } finally { $in.Dispose() }
-                } finally { $out.Dispose() }
-            }
-        } finally { $zip.Dispose() }
-    } finally { $fs.Dispose() }
+    New-FolderZipLong -SourceDir $SourceDir -ZipPath $ZipPath -TopName $TopName
 }
 
 function Find-BundleRoot {
@@ -464,7 +578,7 @@ if ($Action -eq 'list-bundle') {
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             $extractDir = Join-Path (Get-RunTempDir) ('dsh-session-zip-' + [guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
-            [IO.Compression.ZipFile]::ExtractToDirectory($bundleFull, $extractDir)
+            Expand-ZipToDirectoryLong -ZipPath $bundleFull -Destination $extractDir
             $bundleRoot = Find-BundleRoot -Dir $extractDir
         } else {
             $bundleRoot = Find-BundleRoot -Dir $bundleFull
@@ -473,7 +587,7 @@ if ($Action -eq 'list-bundle') {
         $result = Invoke-SessionHelper -Arguments @('list-bundle', '--bundle-dir', $bundleRoot)
     } finally {
         if ($extractDir -and (Test-Path -LiteralPath $extractDir)) {
-            Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-PathLong $extractDir
         }
     }
     if ($ListFile) {
@@ -604,7 +718,7 @@ if ($Action -eq 'export') {
                 if (Test-Path -LiteralPath $outFull -PathType Container) { Remove-Item -LiteralPath $outFull -Force }
                 [IO.Directory]::Move($tmpDir, $outFull)
             } else {
-                Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-PathLong $tmpDir
             }
         } else {
             if (Test-Path -LiteralPath $outFull -PathType Container) { Remove-Item -LiteralPath $outFull -Force }
@@ -620,7 +734,7 @@ if ($Action -eq 'export') {
         }
         Write-Output '提示：在另一台电脑上用 DSH 的“对话导入”页把此会话包导入任意工作区即可继续这段对话。'
     } catch {
-        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-PathLong $tmpDir
         if ($Zip -and (Test-Path -LiteralPath $zipFull -PathType Leaf)) { Remove-Item -LiteralPath $zipFull -Force -ErrorAction SilentlyContinue }
         throw
     } finally {
@@ -649,7 +763,7 @@ if ($Action -eq 'import') {
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             $extractDir = Join-Path (Get-RunTempDir) ('dsh-session-zip-' + [guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
-            [IO.Compression.ZipFile]::ExtractToDirectory($bundleFull, $extractDir)
+            Expand-ZipToDirectoryLong -ZipPath $bundleFull -Destination $extractDir
             $bundleRoot = Find-BundleRoot -Dir $extractDir
         } else {
             $bundleRoot = Find-BundleRoot -Dir $bundleFull
@@ -689,7 +803,7 @@ if ($Action -eq 'import') {
         }
     } finally {
         if ($extractDir -and (Test-Path -LiteralPath $extractDir)) {
-            Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-PathLong $extractDir
         }
     }
     exit 0
