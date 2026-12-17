@@ -3,8 +3,10 @@ dsh-backup.config.json
 
 # Runtime/temporary files
 .dsh-tmp/
+/exports/
 *.log
 *.tmp
+open-folder-result.txt
 
 # OS metadata
 Thumbs.db

@@ -55,11 +55,28 @@ function Get-EffectiveDshHome {
     return $v
 }
 
+function Test-ExportDirWritable {
+    param([string]$Dir)
+    try {
+        if ([string]::IsNullOrWhiteSpace($Dir)) { return $false }
+        if (-not [System.IO.Directory]::Exists($Dir)) { [void][System.IO.Directory]::CreateDirectory($Dir) }
+        $probe = Join-Path $Dir ('.dsh-write-test-' + [guid]::NewGuid().ToString('N') + '.tmp')
+        [System.IO.File]::WriteAllText($probe, 'ok')
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch { return $false }
+}
+
 function Get-EffectiveExportDir {
-    $v = [string](Get-CfgValue 'exportDir' '')
-    if (-not [string]::IsNullOrWhiteSpace($v)) { return $v }
-    if (Test-Path -LiteralPath 'D:\') { return 'D:\dsh-snapshot' }
-    return (Join-Path $env:USERPROFILE 'dsh-snapshot')
+    $dir = Join-Path $script:scriptDir 'exports'
+    try {
+        if (-not [System.IO.Directory]::Exists($dir)) { [void][System.IO.Directory]::CreateDirectory($dir) }
+    } catch { }
+    return $dir
+}
+
+function Get-FullSnapshotExportDir {
+    return (Join-Path (Get-EffectiveExportDir) 'dsh-snapshot')
 }
 
 function Get-EffectiveRepo {
@@ -465,26 +482,175 @@ function Select-FolderDialog {
     return $null
 }
 
-function Start-GitHubDesktopGui {
-    $candidates = @(
-        (Join-Path $env:LOCALAPPDATA 'GitHubDesktop\GitHubDesktop.exe'),
-        (Join-Path $env:ProgramFiles 'GitHub Desktop\GitHubDesktop.exe')
-    )
-    foreach ($p in $candidates) {
-        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
-            try { Start-Process -FilePath $p | Out-Null; return $true } catch { }
-        }
-    }
-    return $false
-}
-
 function New-Label {
     param([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H = 22)
     $l = New-Object System.Windows.Forms.Label
     $l.Text = $Text
     $l.Location = New-Object System.Drawing.Point -ArgumentList @($X, $Y)
     $l.Size = New-Object System.Drawing.Size -ArgumentList @($W, $H)
+    $l.AutoSize = $true
     return $l
+}
+
+function New-WrapLabel {
+    param([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$MaxH = 0)
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $Text
+    $l.Location = New-Object System.Drawing.Point -ArgumentList @($X, $Y)
+    $l.AutoSize = $true
+    $l.MaximumSize = New-Object System.Drawing.Size -ArgumentList @($W, $MaxH)
+    return $l
+}
+
+function Open-ExportFolder {
+    $dir = Get-EffectiveExportDir
+    if (-not (Test-ExportDirWritable $dir)) {
+        $msg = "无法写入导出文件夹：`n" + $dir + "`n`n请将工具放在可写文件夹中运行。"
+        Add-Log $msg
+        [void][System.Windows.Forms.MessageBox]::Show($msg, 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+    if (Open-FolderInExplorer -Path $dir) {
+        Add-Log ("已打开导出文件夹: " + $dir + "`r`n")
+    } else {
+        Add-Log ("无法调用资源管理器，改为显示导出文件夹内容: " + $dir + "`r`n")
+        Show-FolderContentsDialog -Path $dir -Reason $script:folderOpenError
+    }
+}
+
+function Open-FolderInExplorer {
+    param([string]$Path)
+    $script:folderOpenError = ''
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        $script:folderOpenError = "文件夹不存在: $Path"
+        return $false
+    }
+    # Call the precompiled launcher with /open. The actual ShellExecuteEx call
+    # lives in the compiled exe, because Add-Type needs %TEMP% and restricted
+    # environments can deny temp access. The launcher uses SEE_MASK_FLAG_NO_UI
+    # and suppressed error mode, so failure is silent and falls back in-app.
+    $launcher = Join-Path $PSScriptRoot 'DSH搬家工具.exe'
+    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+        $script:folderOpenError = '找不到 DSH搬家工具.exe，无法调用系统资源管理器。'
+        return $false
+    }
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $launcher
+        $psi.Arguments = '/open "' + $Path + '"'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if ($null -eq $proc) {
+            $script:folderOpenError = '系统未能启动文件夹打开组件。'
+            return $false
+        }
+        if (-not $proc.WaitForExit(5000)) {
+            try { $proc.Kill() } catch { }
+            $script:folderOpenError = '调用系统资源管理器超时。'
+            return $false
+        }
+        $code = $proc.ExitCode
+        if ($code -eq 0) { return $true }
+        $resultFile = Join-Path $PSScriptRoot 'open-folder-result.txt'
+        $detail = ''
+        try {
+            if (Test-Path -LiteralPath $resultFile) {
+                $detail = ([System.IO.File]::ReadAllText($resultFile, [System.Text.Encoding]::UTF8)).Trim()
+                $detail = ($detail -replace "`r`n", ' | ' -replace "`n", ' | ')
+                if ($detail.Length -gt 360) { $detail = $detail.Substring(0, 360) + '...' }
+            }
+        } catch { }
+        if ($detail) {
+            $script:folderOpenError = "无法调用系统资源管理器（错误码 $code）。$detail"
+        } else {
+            $script:folderOpenError = "系统拒绝调用资源管理器（错误码 $code）。"
+        }
+    } catch {
+        $script:folderOpenError = ('打开资源管理器失败: ' + $_.Exception.Message)
+    }
+    return $false
+}
+function Copy-FolderPathToClipboard {
+    param([string]$Path)
+    try {
+        [System.Windows.Forms.Clipboard]::SetText($Path)
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Show-FolderContentsDialog {
+    param([string]$Path, [string]$Reason = '')
+    $script:fallbackFolderPath = $Path
+    $copied = Copy-FolderPathToClipboard -Path $Path
+    $dlg = New-Object System.Windows.Forms.Form
+    $script:folderDialog = $dlg
+    $dlg.Text = '文件夹内容 - DSH 搬家工具'
+    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.ClientSize = New-Object System.Drawing.Size(820, 480)
+    $dlg.MinimizeBox = $false
+    $dlg.MaximizeBox = $false
+    $dlg.ShowInTaskbar = $false
+    $dlg.Tag = $Path
+
+    $note = ''
+    if ($Reason) { $note += "系统资源管理器调用失败：" + $Reason + "`r`n" }
+    $note += "文件夹：" + $Path
+    if ($copied) { $note += "`r`n路径已复制到剪贴板，可直接粘贴到资源管理器地址栏。" }
+    $lbl = New-WrapLabel $note 16 12 788
+    $dlg.Controls.Add($lbl)
+    $listTop = 12 + $lbl.PreferredHeight + 10
+    if ($listTop -lt 58) { $listTop = 58 }
+    $listH = 480 - $listTop - 62
+    if ($listH -lt 160) { $listH = 160 }
+
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Location = New-Object System.Drawing.Point -ArgumentList @(16, $listTop)
+    $lv.Size = New-Object System.Drawing.Size -ArgumentList @(788, $listH)
+    $lv.View = [System.Windows.Forms.View]::Details
+    $lv.FullRowSelect = $true
+    $lv.GridLines = $true
+    $lv.HideSelection = $false
+    [void]$lv.Columns.Add('名称', 460)
+    [void]$lv.Columns.Add('修改时间', 150)
+    [void]$lv.Columns.Add('大小', 90)
+    [void]$lv.Columns.Add('类型', 70)
+    $children = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Sort-Object @{ Expression = { $_.PSIsContainer }; Descending = $true }, Name)
+    foreach ($f in $children) {
+        $it = New-Object System.Windows.Forms.ListViewItem($f.Name)
+        [void]$it.SubItems.Add($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))
+        if ($f.PSIsContainer) {
+            [void]$it.SubItems.Add('')
+            [void]$it.SubItems.Add('文件夹')
+        } else {
+            [void]$it.SubItems.Add((Format-UiSize $f.Length))
+            [void]$it.SubItems.Add('文件')
+        }
+        [void]$lv.Items.Add($it)
+    }
+    $dlg.Controls.Add($lv)
+
+    $btnCopy = New-Object System.Windows.Forms.Button
+    $btnCopy.Text = '复制路径'
+    $btnCopy.Location = New-Object System.Drawing.Point -ArgumentList @(586, 438)
+    $btnCopy.Size = New-Object System.Drawing.Size -ArgumentList @(96, 32)
+    $btnCopy.Add_Click({
+        $pathToCopy = [string]$script:fallbackFolderPath
+        if (Copy-FolderPathToClipboard -Path $pathToCopy) {
+            [void][System.Windows.Forms.MessageBox]::Show('路径已复制到剪贴板。', 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        }
+    })
+    $dlg.Controls.Add($btnCopy)
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = '关闭'
+    $btnClose.Location = New-Object System.Drawing.Point -ArgumentList @(692, 438)
+    $btnClose.Size = New-Object System.Drawing.Size -ArgumentList @(96, 32)
+    $btnClose.Add_Click({ $script:folderDialog.Close() })
+    $dlg.Controls.Add($btnClose)
+    [void]$dlg.ShowDialog()
+    $dlg.Dispose()
 }
 
 function New-Button {
@@ -1473,7 +1639,10 @@ function Update-UiAfterRestore {
     param([bool]$RefreshSessions = $true)
     try { Load-BackupList -Auto } catch { Add-Log ('刷新备份列表失败：' + $_.Exception.Message + "`r`n") }
     if ($RefreshSessions) {
-        try { Load-LocalSessionList } catch { Add-Log ('刷新会话列表失败：' + $_.Exception.Message + "`r`n") }
+        try {
+            if ($tabs.SelectedTab -eq $tabImport) { Clear-SessionListForBundle }
+            else { Load-LocalSessionList }
+        } catch { Add-Log ('刷新会话列表失败：' + $_.Exception.Message + "`r`n") }
     }
 }
 
@@ -1516,17 +1685,54 @@ function Load-BundleSessionList {
     }
 }
 
+function Move-SessionPanelToTab {
+    param($Tab, [int]$Y = 140)
+    if ($null -eq $script:pnlSessionList -or $null -eq $Tab) { return }
+    if ($script:pnlSessionList.Parent -ne $Tab) {
+        if ($null -ne $script:pnlSessionList.Parent) {
+            $script:pnlSessionList.Parent.Controls.Remove($script:pnlSessionList)
+        }
+        $Tab.Controls.Add($script:pnlSessionList)
+    }
+    $script:pnlSessionList.Location = New-Object System.Drawing.Point -ArgumentList @(16, $Y)
+}
+
+function Clear-SessionListForBundle {
+    if ($script:busy) { return }
+    $script:sessionRows = @()
+    $script:sessionChecked = @{}
+    $script:sessionListMode = ''
+    $script:sessionSourcePath = ''
+    $script:sessionListSuspended = $true
+    try {
+        if ($null -ne $script:lvSessions) { $script:lvSessions.Items.Clear() }
+        if ($null -ne $script:txtSessionSearch) { $script:txtSessionSearch.Text = '' }
+        if ($null -ne $script:cmbSessionWorkspace) {
+            $script:cmbSessionWorkspace.Items.Clear()
+            [void]$script:cmbSessionWorkspace.Items.Add('全部工作区')
+            $script:cmbSessionWorkspace.SelectedIndex = 0
+        }
+        if ($null -ne $script:btnSessionDelete) { $script:btnSessionDelete.Enabled = $false }
+        if ($null -ne $script:lblSessionListInfo) {
+            $script:lblSessionListInfo.Text = '请选择会话包（文件夹或 ZIP）读取要导入的对话。'
+        }
+    } finally {
+        $script:sessionListSuspended = $false
+    }
+}
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'DSH 搬家工具'
-$form.ClientSize = New-Object System.Drawing.Size -ArgumentList @(1000, 790)
+$form.ClientSize = New-Object System.Drawing.Size -ArgumentList @(1040, 810)
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
-$form.MinimumSize = New-Object System.Drawing.Size -ArgumentList @(860, 640)
+$form.MinimumSize = New-Object System.Drawing.Size -ArgumentList @(960, 840)
 $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
 $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+$script:toolTip = New-Object System.Windows.Forms.ToolTip
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Location = New-Object System.Drawing.Point -ArgumentList @(12, 12)
-$tabs.Size = New-Object System.Drawing.Size -ArgumentList @(976, 494)
+$tabs.Size = New-Object System.Drawing.Size -ArgumentList @(1016, 524)
 $tabs.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
 $form.Controls.Add($tabs)
 
@@ -1535,33 +1741,40 @@ $tabOps.Text = '数据迁移'
 $tabOps.AutoScroll = $true
 $tabs.TabPages.Add($tabOps)
 
-$script:lblDshHome = New-Label 'DSH_HOME:' 16 8 920
-$script:lblProfile = New-Label 'Profile:' 16 30 920
-$script:lblRepo = New-Label '快照/仓库目录:' 16 52 920
-$script:lblExport = New-Label '默认导出目录:' 16 74 920
+$script:lblDshHome = New-Label 'DSH_HOME:' 16 6 760
+$script:lblProfile = New-Label 'Profile:' 16 28 760
+$script:lblRepo = New-Label '默认快照目录:' 16 50 760
+$script:lblExport = New-Label '导出目录（固定）:' 16 72 760
 $tabOps.Controls.Add($script:lblDshHome)
 $tabOps.Controls.Add($script:lblProfile)
 $tabOps.Controls.Add($script:lblRepo)
 $tabOps.Controls.Add($script:lblExport)
+$script:btnOpenExport = New-Button '打开导出文件夹' 800 14 190 40
+$script:toolTip.SetToolTip($script:btnOpenExport, '打开工具目录下的 exports 文件夹，里面存放导出的快照、会话包和 ZIP。')
+$tabOps.Controls.Add($script:btnOpenExport)
 
-$grpExport = New-GroupBox '导出快照' 12 100 946 148
+$grpExport = New-GroupBox '导出完整快照（会话、工作区、技能 + 可选插件）' 12 96 992 158
 $tabOps.Controls.Add($grpExport)
-$script:btnExportFolder = New-Button '导出到文件夹' 20 28 280 40
-$script:btnExportZip = New-Button '导出 ZIP（自动清理临时快照）' 320 28 330 40
+$script:btnExportFolder = New-Button '导出到文件夹' 20 22 300 36
+$script:btnExportZip = New-Button '导出 ZIP（自动清理临时快照）' 330 22 360 36
 $script:chkPlugins = New-Object System.Windows.Forms.CheckBox
-$script:chkPlugins.Text = '迁移插件配置和插件数据（不含 node_modules；目标电脑安装插件）'
-$script:chkPlugins.Location = New-Object System.Drawing.Point -ArgumentList @(20, 74)
-$script:chkPlugins.Size = New-Object System.Drawing.Size -ArgumentList @(880, 22)
+$script:chkPlugins.Text = '完整快照包含插件配置和插件数据（不含 node_modules；目标电脑还原后需安装插件）'
+$script:chkPlugins.Location = New-Object System.Drawing.Point -ArgumentList @(20, 62)
+$script:chkPlugins.AutoSize = $false
+$script:chkPlugins.Size = New-Object System.Drawing.Size -ArgumentList @(940, 22)
 $script:chkPlugins.Checked = $true
+$script:toolTip.SetToolTip($script:chkPlugins, "勾选：完整快照包含插件配置和插件数据。`r`n取消勾选：只跳过插件配置和数据；会话、工作区、技能等仍会导出。`r`n如果只想处理插件，请使用下方的「仅插件模式」。")
 $script:chkKeepFolder = New-Object System.Windows.Forms.CheckBox
-$script:chkKeepFolder.Text = 'ZIP 导出后保留临时快照文件夹'
-$script:chkKeepFolder.Location = New-Object System.Drawing.Point -ArgumentList @(20, 97)
-$script:chkKeepFolder.Size = New-Object System.Drawing.Size -ArgumentList @(880, 22)
+$script:chkKeepFolder.Text = '导出 ZIP 后保留快照文件夹（默认只保留 ZIP）'
+$script:chkKeepFolder.Location = New-Object System.Drawing.Point -ArgumentList @(20, 85)
+$script:chkKeepFolder.AutoSize = $false
+$script:chkKeepFolder.Size = New-Object System.Drawing.Size -ArgumentList @(940, 22)
 $script:chkKeepFolder.Checked = $false
 $script:chkPluginsOnly = New-Object System.Windows.Forms.CheckBox
-$script:chkPluginsOnly.Text = '仅插件模式（只备份/还原插件配置和插件数据；不含会话、自动化、工作区和技能）'
-$script:chkPluginsOnly.Location = New-Object System.Drawing.Point -ArgumentList @(20, 120)
-$script:chkPluginsOnly.Size = New-Object System.Drawing.Size -ArgumentList @(880, 22)
+$script:chkPluginsOnly.Text = "仅插件模式：只处理插件配置和插件数据`r`n（不含会话、自动化任务、工作区和技能）"
+$script:chkPluginsOnly.Location = New-Object System.Drawing.Point -ArgumentList @(20, 108)
+$script:chkPluginsOnly.AutoSize = $false
+$script:chkPluginsOnly.Size = New-Object System.Drawing.Size -ArgumentList @(940, 38)
 $script:chkPluginsOnly.Checked = $false
 $grpExport.Controls.Add($script:btnExportFolder)
 $grpExport.Controls.Add($script:btnExportZip)
@@ -1569,120 +1782,139 @@ $grpExport.Controls.Add($script:chkPlugins)
 $grpExport.Controls.Add($script:chkKeepFolder)
 $grpExport.Controls.Add($script:chkPluginsOnly)
 
-$grpRestore = New-GroupBox '还原快照' 12 252 946 118
+$grpRestore = New-GroupBox '还原快照' 12 258 992 100
 $tabOps.Controls.Add($grpRestore)
-$script:btnRestoreFolder = New-Button '从快照文件夹还原...' 20 30 280 40
-$script:btnRestoreZip = New-Button '从 ZIP 还原...' 320 30 280 40
-$lblRestoreHint = New-Label '还原前会自动备份本机 DSH 数据；还原需要先完全退出 DSH。' 20 78 900 22
+$script:btnRestoreFolder = New-Button '从快照文件夹还原（可选源）...' 20 24 300 36
+$script:btnRestoreZip = New-Button '从 ZIP 还原（可选源）...' 330 24 300 36
+$lblRestoreHint = New-WrapLabel '还原前会自动备份本机 DSH 数据；还原需要先完全退出 DSH。还原来源可以是任意位置的快照文件夹或 ZIP。' 20 66 940
 $grpRestore.Controls.Add($script:btnRestoreFolder)
 $grpRestore.Controls.Add($script:btnRestoreZip)
 $grpRestore.Controls.Add($lblRestoreHint)
 
-$grpMaint = New-GroupBox '维护与高级操作' 12 376 946 114
+$grpMaint = New-GroupBox '维护与诊断' 12 364 992 100
 $tabOps.Controls.Add($grpMaint)
-$script:btnPlugins = New-Button '安装 / 检查插件' 20 28 210 40
-$script:btnStatus = New-Button '查看状态 / 环境诊断' 240 28 210 40
-$script:btnGitPack = New-Button 'GitHub 仓库打包（本地提交）' 460 28 220 40
-$script:btnGitRestore = New-Button '从 GitHub 仓库还原' 690 28 210 40
+$script:btnPlugins = New-Button '安装 / 检查插件' 20 24 210 38
+$script:btnStatus = New-Button '查看状态 / 环境诊断' 240 24 210 38
 $grpMaint.Controls.Add($script:btnPlugins)
 $grpMaint.Controls.Add($script:btnStatus)
-$grpMaint.Controls.Add($script:btnGitPack)
-$grpMaint.Controls.Add($script:btnGitRestore)
 
-$tabSessions = New-Object System.Windows.Forms.TabPage
-$tabSessions.Text = '对话迁移'
-$tabSessions.AutoScroll = $true
-$tabs.TabPages.Add($tabSessions)
+$tabExport = New-Object System.Windows.Forms.TabPage
+$tabExport.Text = '对话导出'
+$tabExport.AutoScroll = $true
+$tabs.TabPages.Add($tabExport)
 
 $script:lblSessionHome = New-Label 'DSH_HOME:' 16 8 930
-$tabSessions.Controls.Add($script:lblSessionHome)
-$lblSessionHint = New-Label '勾选需要的对话后导出；本机列表可勾选后删除（先备份）；或选择会话包并勾选其中的根对话，再导入到自定义工作区。子会话和附件会自动跟随。' 16 30 930
-$tabSessions.Controls.Add($lblSessionHint)
-$script:btnSessionsRefresh = New-Button '读取本机会话' 16 54 160 32
-$script:btnSessionBundleFolder = New-Button '选择会话包文件夹...' 186 54 180 32
-$script:btnSessionBundleZip = New-Button '选择会话包 ZIP...' 376 54 170 32
-$script:btnSessionExportFolder = New-Button '导出所选到文件夹...' 556 54 180 32
-$script:btnSessionExportZip = New-Button '导出所选为 ZIP...' 746 54 180 32
-$tabSessions.Controls.Add($script:btnSessionsRefresh)
-$tabSessions.Controls.Add($script:btnSessionBundleFolder)
-$tabSessions.Controls.Add($script:btnSessionBundleZip)
-$tabSessions.Controls.Add($script:btnSessionExportFolder)
-$tabSessions.Controls.Add($script:btnSessionExportZip)
+$tabExport.Controls.Add($script:lblSessionHome)
+$lblSessionExportHint = New-WrapLabel '导出本机对话：先读取本机会话，勾选需要的对话，再导出到固定导出文件夹。子会话和附件会自动包含；归档对话也可以导出。删除本机对话前会自动备份。' 16 32 976
+$tabExport.Controls.Add($lblSessionExportHint)
+$script:btnSessionsRefresh = New-Button '读取本机会话' 16 72 160 32
+$script:btnSessionExportFolder = New-Button '导出所选到文件夹...' 186 72 210 32
+$script:btnSessionExportZip = New-Button '导出所选为 ZIP...' 406 72 190 32
+$script:btnOpenSessionExport = New-Button '打开导出文件夹' 606 72 170 32
+$script:btnSessionDelete = New-Button '删除所选本机对话...' 786 72 190 32
+$script:btnSessionDelete.Enabled = $false
+$tabExport.Controls.Add($script:btnSessionsRefresh)
+$tabExport.Controls.Add($script:btnSessionExportFolder)
+$tabExport.Controls.Add($script:btnSessionExportZip)
+$tabExport.Controls.Add($script:btnOpenSessionExport)
+$tabExport.Controls.Add($script:btnSessionDelete)
+$lblSessionExportDest = New-WrapLabel '导出位置固定为工具目录下的 exports 文件夹；导出成功后，运行日志和提示框会显示实际完整路径。' 16 110 976
+$tabExport.Controls.Add($lblSessionExportDest)
 
-$lblSessionSearch = New-Label '搜索:' 16 96 40 22
-$tabSessions.Controls.Add($lblSessionSearch)
+$script:pnlSessionList = New-Object System.Windows.Forms.Panel
+$script:pnlSessionList.Location = New-Object System.Drawing.Point -ArgumentList @(16, 140)
+$script:pnlSessionList.Size = New-Object System.Drawing.Size -ArgumentList @(976, 208)
+
+$lblSessionSearch = New-Label '搜索:' 4 4 40
+$script:pnlSessionList.Controls.Add($lblSessionSearch)
 $script:txtSessionSearch = New-Object System.Windows.Forms.TextBox
-$script:txtSessionSearch.Location = New-Object System.Drawing.Point -ArgumentList @(58, 93)
+$script:txtSessionSearch.Location = New-Object System.Drawing.Point -ArgumentList @(50, 1)
 $script:txtSessionSearch.Size = New-Object System.Drawing.Size -ArgumentList @(220, 24)
 $script:txtSessionSearch.Text = ''
-$tabSessions.Controls.Add($script:txtSessionSearch)
-$lblSessionWorkspace = New-Label '工作区:' 288 96 46 22
-$tabSessions.Controls.Add($lblSessionWorkspace)
+$script:pnlSessionList.Controls.Add($script:txtSessionSearch)
+$lblSessionWorkspace = New-Label '工作区:' 284 4 46
+$script:pnlSessionList.Controls.Add($lblSessionWorkspace)
 $script:cmbSessionWorkspace = New-Object System.Windows.Forms.ComboBox
-$script:cmbSessionWorkspace.Location = New-Object System.Drawing.Point -ArgumentList @(336, 92)
-$script:cmbSessionWorkspace.Size = New-Object System.Drawing.Size -ArgumentList @(210, 24)
+$script:cmbSessionWorkspace.Location = New-Object System.Drawing.Point -ArgumentList @(350, 0)
+$script:cmbSessionWorkspace.Size = New-Object System.Drawing.Size -ArgumentList @(230, 24)
 $script:cmbSessionWorkspace.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-$tabSessions.Controls.Add($script:cmbSessionWorkspace)
-$script:btnSessionSelectAll = New-Button '全选当前' 558 90 100 28
-$tabSessions.Controls.Add($script:btnSessionSelectAll)
-$script:btnSessionClearAll = New-Button '取消全选' 666 90 100 28
-$tabSessions.Controls.Add($script:btnSessionClearAll)
-$lblSessionFilterHint = New-Label '搜索匹配标题 / ID / 工作区 / 状态；勾选在过滤后保留' 776 96 172 22
-$tabSessions.Controls.Add($lblSessionFilterHint)
+$script:pnlSessionList.Controls.Add($script:cmbSessionWorkspace)
+$script:btnSessionSelectAll = New-Button '全选当前' 594 0 96 28
+$script:pnlSessionList.Controls.Add($script:btnSessionSelectAll)
+$script:btnSessionClearAll = New-Button '取消全选' 698 0 90 28
+$script:pnlSessionList.Controls.Add($script:btnSessionClearAll)
+$lblSessionFilterHint = New-WrapLabel '搜索匹配标题 / ID / 工作区 / 状态；勾选在过滤后保留' 796 2 170
+$script:pnlSessionList.Controls.Add($lblSessionFilterHint)
 
 $script:lvSessions = New-Object System.Windows.Forms.ListView
-$script:lvSessions.Location = New-Object System.Drawing.Point -ArgumentList @(16, 124)
-$script:lvSessions.Size = New-Object System.Drawing.Size -ArgumentList @(930, 160)
+$script:lvSessions.Location = New-Object System.Drawing.Point -ArgumentList @(4, 48)
+$script:lvSessions.Size = New-Object System.Drawing.Size -ArgumentList @(968, 132)
 $script:lvSessions.View = [System.Windows.Forms.View]::Details
 $script:lvSessions.CheckBoxes = $true
 $script:lvSessions.FullRowSelect = $true
 $script:lvSessions.HideSelection = $false
 $script:lvSessions.GridLines = $true
-[void]$script:lvSessions.Columns.Add('标题', 245)
-[void]$script:lvSessions.Columns.Add('状态', 65)
-[void]$script:lvSessions.Columns.Add('更新时间', 110)
-[void]$script:lvSessions.Columns.Add('工作区 / 来源', 165)
-[void]$script:lvSessions.Columns.Add('大小', 60)
-[void]$script:lvSessions.Columns.Add('原路径 / 说明', 245)
-$tabSessions.Controls.Add($script:lvSessions)
-$script:lblSessionListInfo = New-Label '尚未读取会话列表。' 16 289 700
-$tabSessions.Controls.Add($script:lblSessionListInfo)
-$script:btnSessionDelete = New-Button '删除所选本机对话...' 730 286 216 30
-$script:btnSessionDelete.Enabled = $false
-$tabSessions.Controls.Add($script:btnSessionDelete)
+[void]$script:lvSessions.Columns.Add('标题', 250)
+[void]$script:lvSessions.Columns.Add('状态', 55)
+[void]$script:lvSessions.Columns.Add('更新时间', 105)
+[void]$script:lvSessions.Columns.Add('工作区 / 来源', 160)
+[void]$script:lvSessions.Columns.Add('大小', 55)
+[void]$script:lvSessions.Columns.Add('原路径 / 说明', 300)
+$script:pnlSessionList.Controls.Add($script:lvSessions)
+$script:lblSessionListInfo = New-Label '尚未读取会话列表。' 4 184 700
+$script:lblSessionListInfo.AutoSize = $false
+$script:lblSessionListInfo.Size = New-Object System.Drawing.Size -ArgumentList @(720, 22)
+$script:lblSessionListInfo.AutoEllipsis = $true
+$script:pnlSessionList.Controls.Add($script:lblSessionListInfo)
 
-$grpSessionImport = New-GroupBox '导入所选对话到指定工作区' 12 314 946 146
-$tabSessions.Controls.Add($grpSessionImport)
-$grpSessionImport.Controls.Add((New-Label '目标工作区路径:' 20 28 125))
+$tabExport.Controls.Add($script:pnlSessionList)
+
+$tabImport = New-Object System.Windows.Forms.TabPage
+$tabImport.Text = '对话导入'
+$tabImport.AutoScroll = $true
+$tabs.TabPages.Add($tabImport)
+
+$script:lblImportHome = New-Label 'DSH_HOME:' 16 8 930
+$tabImport.Controls.Add($script:lblImportHome)
+$lblSessionImportHint = New-WrapLabel '导入对话：先选择会话包（文件夹或 ZIP），勾选包中要导入的对话，再选择目标工作区。导入可自定义工作区路径，不受原设备路径限制；子会话和附件会自动跟随。' 16 32 976
+$tabImport.Controls.Add($lblSessionImportHint)
+$script:btnSessionBundleFolder = New-Button '选择会话包文件夹...' 16 72 210 32
+$script:btnSessionBundleZip = New-Button '选择会话包 ZIP...' 236 72 180 32
+$tabImport.Controls.Add($script:btnSessionBundleFolder)
+$tabImport.Controls.Add($script:btnSessionBundleZip)
+
+$grpSessionImport = New-GroupBox '导入所选对话到指定工作区' 12 330 976 150
+$tabImport.Controls.Add($grpSessionImport)
+$grpSessionImport.Controls.Add((New-Label '目标工作区路径:' 20 32 125))
 $script:txtSessionTarget = New-Object System.Windows.Forms.TextBox
-$script:txtSessionTarget.Location = New-Object System.Drawing.Point -ArgumentList @(150, 26)
-$script:txtSessionTarget.Size = New-Object System.Drawing.Size -ArgumentList @(560, 24)
+$script:txtSessionTarget.Location = New-Object System.Drawing.Point -ArgumentList @(150, 30)
+$script:txtSessionTarget.Size = New-Object System.Drawing.Size -ArgumentList @(520, 24)
 $grpSessionImport.Controls.Add($script:txtSessionTarget)
-$btnSessionTargetBrowse = New-Button '浏览...' 720 24 80 28
+$btnSessionTargetBrowse = New-Button '浏览...' 680 26 80 28
 $grpSessionImport.Controls.Add($btnSessionTargetBrowse)
-$script:btnSessionImport = New-Button '导入所选对话' 810 22 120 34
+$script:btnSessionImport = New-Button '导入所选对话' 770 24 180 34
 $grpSessionImport.Controls.Add($script:btnSessionImport)
-$grpSessionImport.Controls.Add((New-Label '工作区标题（留空自动）:' 20 60 125))
+$grpSessionImport.Controls.Add((New-Label '工作区标题（留空自动）:' 20 68 160))
 $script:txtSessionTitle = New-Object System.Windows.Forms.TextBox
-$script:txtSessionTitle.Location = New-Object System.Drawing.Point -ArgumentList @(150, 58)
-$script:txtSessionTitle.Size = New-Object System.Drawing.Size -ArgumentList @(560, 24)
+$script:txtSessionTitle.Location = New-Object System.Drawing.Point -ArgumentList @(190, 66)
+$script:txtSessionTitle.Size = New-Object System.Drawing.Size -ArgumentList @(480, 24)
 $grpSessionImport.Controls.Add($script:txtSessionTitle)
 $script:rbSessionMove = New-Object System.Windows.Forms.RadioButton
 $script:rbSessionMove.Text = '移动：保持原会话 ID，从旧工作区移走'
-$script:rbSessionMove.Location = New-Object System.Drawing.Point -ArgumentList @(150, 86)
-$script:rbSessionMove.Size = New-Object System.Drawing.Size -ArgumentList @(380, 22)
+$script:rbSessionMove.Location = New-Object System.Drawing.Point -ArgumentList @(180, 94)
+$script:rbSessionMove.AutoSize = $true
 $script:rbSessionMove.Checked = $true
 $grpSessionImport.Controls.Add($script:rbSessionMove)
 $script:rbSessionCopy = New-Object System.Windows.Forms.RadioButton
 $script:rbSessionCopy.Text = '复制：生成新会话 ID，原对话保留'
-$script:rbSessionCopy.Location = New-Object System.Drawing.Point -ArgumentList @(540, 86)
-$script:rbSessionCopy.Size = New-Object System.Drawing.Size -ArgumentList @(390, 22)
+$script:rbSessionCopy.Location = New-Object System.Drawing.Point -ArgumentList @(540, 94)
+$script:rbSessionCopy.AutoSize = $true
 $script:rbSessionCopy.Checked = $false
 $grpSessionImport.Controls.Add($script:rbSessionCopy)
 $script:chkSessionOverwrite = New-Object System.Windows.Forms.CheckBox
 $script:chkSessionOverwrite.Text = '移动时覆盖本机同 ID 会话（会先备份；不勾选则冲突时报错）'
-$script:chkSessionOverwrite.Location = New-Object System.Drawing.Point -ArgumentList @(150, 112)
-$script:chkSessionOverwrite.Size = New-Object System.Drawing.Size -ArgumentList @(700, 22)
+$script:chkSessionOverwrite.Location = New-Object System.Drawing.Point -ArgumentList @(180, 120)
+$script:chkSessionOverwrite.AutoSize = $true
 $script:chkSessionOverwrite.Checked = $false
 $grpSessionImport.Controls.Add($script:chkSessionOverwrite)
 $script:rbSessionCopy.Add_CheckedChanged({
@@ -1699,15 +1931,17 @@ $tabBackups.Text = '备份与回滚'
 $tabBackups.AutoScroll = $true
 $tabs.TabPages.Add($tabBackups)
 
-$script:lblBackupInfo = New-Label ('当前备份目录: ' + (Get-EffectiveBackupDir)) 16 8 936 24
+$script:lblBackupInfo = New-Label ('当前备份目录: ' + (Get-EffectiveBackupDir)) 16 8 960 24
+$script:lblBackupInfo.AutoSize = $false
+$script:lblBackupInfo.Size = New-Object System.Drawing.Size -ArgumentList @(960, 22)
 $script:lblBackupInfo.AutoEllipsis = $true
 $tabBackups.Controls.Add($script:lblBackupInfo)
-$lblBackupHint = New-Label '备份来源：全量备份（backups）、导入前备份（session-imports）、删除前备份（session-deletes）。恢复前会先关闭 DSH；全量备份恢复会要求为每个源工作区选择目标路径。' 16 34 936 22
+$lblBackupHint = New-WrapLabel '备份来源：全量备份（backups）、导入前备份（session-imports）、删除前备份（session-deletes）。恢复前会先关闭 DSH；全量备份恢复会要求为每个源工作区选择目标路径。' 16 34 970
 $tabBackups.Controls.Add($lblBackupHint)
 
 $script:lvBackups = New-Object System.Windows.Forms.ListView
-$script:lvBackups.Location = New-Object System.Drawing.Point -ArgumentList @(16, 62)
-$script:lvBackups.Size = New-Object System.Drawing.Size -ArgumentList @(936, 326)
+$script:lvBackups.Location = New-Object System.Drawing.Point -ArgumentList @(16, 78)
+$script:lvBackups.Size = New-Object System.Drawing.Size -ArgumentList @(968, 300)
 $script:lvBackups.View = [System.Windows.Forms.View]::Details
 $script:lvBackups.FullRowSelect = $true
 $script:lvBackups.HideSelection = $false
@@ -1716,21 +1950,21 @@ $script:lvBackups.MultiSelect = $false
 [void]$script:lvBackups.Columns.Add('时间', 145)
 [void]$script:lvBackups.Columns.Add('类型', 70)
 [void]$script:lvBackups.Columns.Add('摘要', 300)
-[void]$script:lvBackups.Columns.Add('路径', 400)
+[void]$script:lvBackups.Columns.Add('路径', 430)
 $tabBackups.Controls.Add($script:lvBackups)
 
-$script:btnBackupRefresh = New-Button '刷新列表' 16 398 120 34
-$script:btnBackupRestore = New-Button '从所选备份恢复...' 146 398 190 34
-$script:btnBackupOpen = New-Button '打开备份目录' 346 398 150 34
-$script:btnBackupCleanup = New-Button '清理未引用附件...' 506 398 180 34
+$script:btnBackupRefresh = New-Button '刷新列表' 16 386 120 34
+$script:btnBackupRestore = New-Button '从所选备份恢复...' 146 386 190 34
+$script:btnBackupOpen = New-Button '打开备份目录' 346 386 150 34
+$script:btnBackupCleanup = New-Button '清理未引用附件...' 506 386 180 34
 $tabBackups.Controls.Add($script:btnBackupRefresh)
 $tabBackups.Controls.Add($script:btnBackupRestore)
 $tabBackups.Controls.Add($script:btnBackupOpen)
 $tabBackups.Controls.Add($script:btnBackupCleanup)
 
-$lblBackupHint2 = New-Label '恢复所选备份：先确认，再关闭 DSH 并执行；会话类备份（导入前 / 删除前）只回滚会话，全量备份会先弹出路径映射。完成后自动刷新备份与会话列表。' 16 440 936 22
+$lblBackupHint2 = New-WrapLabel '恢复所选备份：先确认，再关闭 DSH 并执行；会话类备份（导入前 / 删除前）只回滚会话，全量备份会先弹出路径映射。完成后自动刷新备份与会话列表。' 16 428 960
 $tabBackups.Controls.Add($lblBackupHint2)
-$lblBackupHint3 = New-Label '清理未引用附件：先预览未引用数量、字节与示例，确认后才会删除；助手会在删除前自动备份。不会触碰仍被引用的附件。' 16 462 936 22
+$lblBackupHint3 = New-WrapLabel '清理未引用附件：先预览未引用数量、字节与示例，确认后才会删除；助手会在删除前自动备份。不会触碰仍被引用的附件。' 16 462 960
 $tabBackups.Controls.Add($lblBackupHint3)
 
 $tabSettings = New-Object System.Windows.Forms.TabPage
@@ -1738,70 +1972,73 @@ $tabSettings.Text = '路径与设置'
 $tabSettings.AutoScroll = $true
 $tabs.TabPages.Add($tabSettings)
 
-$lblPathHint = New-Label '留空表示使用默认值（环境变量 / 安装时默认路径）。保存后立即生效。' 18 12 920
+$lblPathHint = New-WrapLabel '留空表示使用默认值（环境变量 / 安装时默认路径）。保存后立即生效。' 18 12 960
 $tabSettings.Controls.Add($lblPathHint)
 
-$tabSettings.Controls.Add((New-Label 'DSH_HOME 目录:' 20 50 170))
+$tabSettings.Controls.Add((New-Label 'DSH_HOME 目录:' 20 50 190))
 $script:txtDshHome = New-Object System.Windows.Forms.TextBox
-$script:txtDshHome.Location = New-Object System.Drawing.Point -ArgumentList @(195, 48)
-$script:txtDshHome.Size = New-Object System.Drawing.Size -ArgumentList @(600, 24)
+$script:txtDshHome.Location = New-Object System.Drawing.Point -ArgumentList @(240, 48)
+$script:txtDshHome.Size = New-Object System.Drawing.Size -ArgumentList @(560, 24)
 $tabSettings.Controls.Add($script:txtDshHome)
-$btnBrowseDshHome = New-Button '浏览...' 805 46 90 28
+$btnBrowseDshHome = New-Button '浏览...' 810 46 90 28
 $tabSettings.Controls.Add($btnBrowseDshHome)
 
-$tabSettings.Controls.Add((New-Label 'Profile（通常留空=desktop）:' 20 90 170))
+$tabSettings.Controls.Add((New-Label 'Profile（通常留空=desktop）:' 20 90 210))
 $script:txtProfile = New-Object System.Windows.Forms.TextBox
-$script:txtProfile.Location = New-Object System.Drawing.Point -ArgumentList @(195, 88)
-$script:txtProfile.Size = New-Object System.Drawing.Size -ArgumentList @(600, 24)
+$script:txtProfile.Location = New-Object System.Drawing.Point -ArgumentList @(240, 88)
+$script:txtProfile.Size = New-Object System.Drawing.Size -ArgumentList @(560, 24)
 $tabSettings.Controls.Add($script:txtProfile)
 
-$tabSettings.Controls.Add((New-Label '快照 / 仓库默认目录:' 20 130 170))
+$tabSettings.Controls.Add((New-Label '默认快照目录:' 20 130 190))
 $script:txtRepo = New-Object System.Windows.Forms.TextBox
-$script:txtRepo.Location = New-Object System.Drawing.Point -ArgumentList @(195, 128)
-$script:txtRepo.Size = New-Object System.Drawing.Size -ArgumentList @(600, 24)
+$script:txtRepo.Location = New-Object System.Drawing.Point -ArgumentList @(240, 128)
+$script:txtRepo.Size = New-Object System.Drawing.Size -ArgumentList @(560, 24)
 $tabSettings.Controls.Add($script:txtRepo)
-$btnBrowseRepo = New-Button '浏览...' 805 126 90 28
+$btnBrowseRepo = New-Button '浏览...' 810 126 90 28
 $tabSettings.Controls.Add($btnBrowseRepo)
 
-$tabSettings.Controls.Add((New-Label '默认导出目录:' 20 170 170))
+$tabSettings.Controls.Add((New-Label '导出目录（固定，只读）:' 20 170 210))
 $script:txtExportDir = New-Object System.Windows.Forms.TextBox
-$script:txtExportDir.Location = New-Object System.Drawing.Point -ArgumentList @(195, 168)
-$script:txtExportDir.Size = New-Object System.Drawing.Size -ArgumentList @(600, 24)
+$script:txtExportDir.Location = New-Object System.Drawing.Point -ArgumentList @(240, 168)
+$script:txtExportDir.Size = New-Object System.Drawing.Size -ArgumentList @(560, 24)
+$script:txtExportDir.ReadOnly = $true
+$script:txtExportDir.TabStop = $false
 $tabSettings.Controls.Add($script:txtExportDir)
-$btnBrowseExport = New-Button '浏览...' 805 166 90 28
+$btnBrowseExport = New-Button '打开' 810 166 90 28
 $tabSettings.Controls.Add($btnBrowseExport)
 
-$tabSettings.Controls.Add((New-Label '还原前本机备份目录:' 20 210 170))
+$tabSettings.Controls.Add((New-Label '还原前本机备份目录:' 20 210 210))
 $script:txtBackupDir = New-Object System.Windows.Forms.TextBox
-$script:txtBackupDir.Location = New-Object System.Drawing.Point -ArgumentList @(195, 208)
-$script:txtBackupDir.Size = New-Object System.Drawing.Size -ArgumentList @(600, 24)
+$script:txtBackupDir.Location = New-Object System.Drawing.Point -ArgumentList @(240, 208)
+$script:txtBackupDir.Size = New-Object System.Drawing.Size -ArgumentList @(560, 24)
 $tabSettings.Controls.Add($script:txtBackupDir)
-$btnBrowseBackup = New-Button '浏览...' 805 206 90 28
+$btnBrowseBackup = New-Button '浏览...' 810 206 90 28
 $tabSettings.Controls.Add($btnBrowseBackup)
 
 $script:txtDshHome.Text = [string](Get-CfgValue 'dshHome' '')
 $script:txtProfile.Text = [string](Get-CfgValue 'profile' '')
 $script:txtRepo.Text = [string](Get-CfgValue 'repo' '')
-$script:txtExportDir.Text = [string](Get-CfgValue 'exportDir' '')
+$script:txtExportDir.Text = Get-EffectiveExportDir
 $script:txtBackupDir.Text = [string](Get-CfgValue 'backupDir' '')
 
 $script:chkAutoInstall = New-Object System.Windows.Forms.CheckBox
 $script:chkAutoInstall.Text = '还原后自动尝试安装插件（CI=true；失败不阻断，稍后可在 DSH 里安装）'
-$script:chkAutoInstall.Location = New-Object System.Drawing.Point -ArgumentList @(195, 244)
-$script:chkAutoInstall.Size = New-Object System.Drawing.Size -ArgumentList @(700, 24)
+$script:chkAutoInstall.Location = New-Object System.Drawing.Point -ArgumentList @(240, 244)
+$script:chkAutoInstall.AutoSize = $false
+$script:chkAutoInstall.Size = New-Object System.Drawing.Size -ArgumentList @(720, 24)
 $script:chkAutoInstall.Checked = [bool](Get-CfgValue 'autoInstallPlugins' $true)
 $tabSettings.Controls.Add($script:chkAutoInstall)
 
-$script:btnSave = New-Button '保存设置' 195 282 160 38
+$script:btnSave = New-Button '保存设置' 240 282 160 38
 $tabSettings.Controls.Add($script:btnSave)
-$lblConfigPath = New-Label ('配置文件: ' + $script:configPath) 20 338 920 22
+$lblConfigPath = New-WrapLabel ('配置文件: ' + $script:configPath) 20 338 960
 $tabSettings.Controls.Add($lblConfigPath)
-$lblAdvanced = New-Label '提示：branch、remoteUrl、workspacePathMap 等高级配置可直接编辑配置文件。' 20 366 920 22
+$lblAdvanced = New-WrapLabel '提示：workspacePathMap、extraWorkspaces 等高级配置可直接编辑配置文件。' 20 366 960
 $tabSettings.Controls.Add($lblAdvanced)
 
 $script:mainForm = $form
 
-$grpLog = New-GroupBox '运行日志' 12 504 976 220
+$grpLog = New-GroupBox '运行日志' 12 540 1016 212
 $grpLog.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
 $form.Controls.Add($grpLog)
 $script:txtLog = New-Object System.Windows.Forms.TextBox
@@ -1814,8 +2051,8 @@ $script:txtLog.Font = New-Object System.Drawing.Font('Consolas', 9)
 $grpLog.Controls.Add($script:txtLog)
 
 $script:progressBar = New-Object System.Windows.Forms.ProgressBar
-$script:progressBar.Location = New-Object System.Drawing.Point -ArgumentList @(16, 732)
-$script:progressBar.Size = New-Object System.Drawing.Size -ArgumentList @(690, 18)
+$script:progressBar.Location = New-Object System.Drawing.Point -ArgumentList @(16, 758)
+$script:progressBar.Size = New-Object System.Drawing.Size -ArgumentList @(760, 18)
 $script:progressBar.Minimum = 0
 $script:progressBar.Maximum = 100
 $script:progressBar.Value = 0
@@ -1824,28 +2061,30 @@ $script:progressBar.Visible = $false
 $script:progressBar.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
 $form.Controls.Add($script:progressBar)
 
-$script:btnCancel = New-Button '取消' 716 728 100 28
+$script:btnCancel = New-Button '取消' 790 754 100 28
 $script:btnCancel.Enabled = $false
 $script:btnCancel.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
 $form.Controls.Add($script:btnCancel)
 
-$script:lblStatus = New-Label '就绪' 16 760 960
+$script:lblStatus = New-Label '就绪' 16 786 960
 $script:lblStatus.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
 $form.Controls.Add($script:lblStatus)
 
 function Update-Summary {
     $script:lblDshHome.Text = 'DSH_HOME: ' + (Get-EffectiveDshHome)
     $script:lblProfile.Text = 'Profile: ' + (Get-EffectiveProfile)
-    $script:lblRepo.Text = '快照/仓库目录: ' + (Get-EffectiveRepo)
-    $script:lblExport.Text = '默认导出目录: ' + (Get-EffectiveExportDir)
+$script:lblRepo.Text = '默认快照目录: ' + (Get-EffectiveRepo)
+    $script:lblExport.Text = '导出目录（固定）: ' + (Get-EffectiveExportDir)
     if ($null -ne $script:lblSessionHome) { $script:lblSessionHome.Text = 'DSH_HOME: ' + (Get-EffectiveDshHome) }
+    if ($null -ne $script:lblImportHome) { $script:lblImportHome.Text = 'DSH_HOME: ' + (Get-EffectiveDshHome) }
 }
 
 $script:actionButtons = @(
     $script:btnExportFolder, $script:btnExportZip,
     $script:btnRestoreFolder, $script:btnRestoreZip,
     $script:btnPlugins, $script:btnStatus,
-    $script:btnGitPack, $script:btnGitRestore, $script:btnSave,
+    $script:btnSave,
+    $script:btnOpenExport, $script:btnOpenSessionExport,
     $script:btnSessionsRefresh, $script:btnSessionBundleFolder, $script:btnSessionBundleZip,
     $script:btnSessionExportFolder, $script:btnSessionExportZip, $script:btnSessionImport,
     $script:btnSessionDelete, $script:btnSessionSelectAll, $script:btnSessionClearAll,
@@ -1863,25 +2102,49 @@ $script:chkPluginsOnly.Add_CheckedChanged({
 
 $script:btnExportFolder.Add_Click({
     if ($script:busy) { return }
-    $a = @('export', '-OutDir', (Get-EffectiveExportDir))
+    $exportsRoot = Get-EffectiveExportDir
+    if (-not (Test-ExportDirWritable $exportsRoot)) {
+        [void][System.Windows.Forms.MessageBox]::Show(("无法写入导出文件夹：`n" + $exportsRoot + "`n`n请将工具放在可写文件夹中运行。"), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+    $outDir = Get-FullSnapshotExportDir
+    $a = @('export', '-OutDir', $outDir)
     if ($script:chkPluginsOnly.Checked) { $a += '-PluginsOnly' }
     elseif (-not $script:chkPlugins.Checked) { $a += '-SkipPlugins' }
-    [void](Invoke-MainWithUi -Arguments $a -NeedClosed)
+    $res = Invoke-MainWithUi -Arguments $a -NeedClosed
+    if ($res -and $res.ExitCode -eq 0) {
+        Add-Log ("导出位置: " + $outDir + "`r`n")
+        [void][System.Windows.Forms.MessageBox]::Show(("已导出到：`n" + $outDir), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    }
 })
 
 $script:btnExportZip.Add_Click({
     if ($script:busy) { return }
-    $a = @('export', '-OutDir', (Get-EffectiveExportDir), '-Zip')
+    $exportsRoot = Get-EffectiveExportDir
+    if (-not (Test-ExportDirWritable $exportsRoot)) {
+        [void][System.Windows.Forms.MessageBox]::Show(("无法写入导出文件夹：`n" + $exportsRoot + "`n`n请将工具放在可写文件夹中运行。"), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+    $outDir = Get-FullSnapshotExportDir
+    $written = $outDir + '.zip'
+    $a = @('export', '-OutDir', $outDir, '-Zip')
     if ($script:chkPluginsOnly.Checked) { $a += '-PluginsOnly' }
     elseif (-not $script:chkPlugins.Checked) { $a += '-SkipPlugins' }
     if ($script:chkKeepFolder.Checked) { $a += '-KeepFolder' }
-    [void](Invoke-MainWithUi -Arguments $a -NeedClosed)
+    $res = Invoke-MainWithUi -Arguments $a -NeedClosed
+    if ($res -and $res.ExitCode -eq 0) {
+        Add-Log ("导出位置: " + $written + "`r`n")
+        $msg = "已导出到：`n" + $written
+        if ($script:chkKeepFolder.Checked) { $msg += "`n`n临时快照文件夹也已保留：`n" + $outDir }
+        [void][System.Windows.Forms.MessageBox]::Show($msg, 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    }
 })
 
 $script:btnRestoreFolder.Add_Click({
     if ($script:busy) { return }
     $initial = Get-EffectiveRepo
-    if (-not (Test-Path -LiteralPath (Join-Path $initial 'manifest.json'))) { $initial = Get-EffectiveExportDir }
+    if (-not (Test-Path -LiteralPath (Join-Path $initial 'manifest.json'))) { $initial = Get-FullSnapshotExportDir }
+    if (-not (Test-Path -LiteralPath $initial)) { $initial = Get-EffectiveExportDir }
     $picked = Select-FolderDialog '选择 DSH 快照文件夹（里面应有 manifest.json）' $initial
     if (-not $picked) { return }
     $root = Find-SnapshotRoot $picked
@@ -1936,29 +2199,14 @@ $script:btnStatus.Add_Click({
     [void](Invoke-MainWithUi -Arguments @('status'))
 })
 
-$script:btnGitPack.Add_Click({
+$script:btnOpenExport.Add_Click({
     if ($script:busy) { return }
-    $repo = Get-EffectiveRepo
-    $a = @('push', '-Repo', $repo, '-NoPush')
-    if ($script:chkPluginsOnly.Checked) { $a += '-PluginsOnly' }
-    elseif (-not $script:chkPlugins.Checked) { $a += '-SkipPlugins' }
-    $res = Invoke-MainWithUi -Arguments $a -NeedClosed
-    if ($res -and $res.ExitCode -eq 0) {
-        $started = Start-GitHubDesktopGui
-        $msg = "本地提交完成。`n`n请打开 GitHub Desktop，选中该仓库后点击 Push origin 上传。`n仓库: $repo"
-        if ($started) { $msg += "`n`n已尝试打开 GitHub Desktop。" }
-        [void][System.Windows.Forms.MessageBox]::Show($msg, 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-    }
+    Open-ExportFolder
 })
 
-$script:btnGitRestore.Add_Click({
+$script:btnOpenSessionExport.Add_Click({
     if ($script:busy) { return }
-    $repo = Get-EffectiveRepo
-    $r = [System.Windows.Forms.MessageBox]::Show("还原前请先在 GitHub Desktop 中 Pull origin 拉取最新快照。`n`n拉取完成后点击「确定」继续还原；点击「取消」中止。", 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OKCancel, [System.Windows.Forms.MessageBoxIcon]::Information)
-    if ($r -ne [System.Windows.Forms.DialogResult]::OK) { return }
-    $a = @('restore', '-Repo', $repo)
-    if ($script:chkPluginsOnly.Checked) { $a += '-PluginsOnly' }
-    [void](Invoke-MainWithUi -Arguments $a -NeedClosed -VersionFallback)
+    Open-ExportFolder
 })
 
 $script:btnSessionsRefresh.Add_Click({
@@ -2012,14 +2260,18 @@ $script:btnSessionExportFolder.Add_Click({
         [void][System.Windows.Forms.MessageBox]::Show('请先在列表中勾选要导出的本机会话。', 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         return
     }
-    $parent = Select-FolderDialog '选择导出父目录（会在其中新建会话包文件夹）' (Get-EffectiveExportDir)
-    if (-not $parent) { return }
+    $parent = Get-EffectiveExportDir
+    if (-not (Test-ExportDirWritable $parent)) {
+        [void][System.Windows.Forms.MessageBox]::Show(("无法写入导出文件夹：`n" + $parent + "`n`n请将工具放在可写文件夹中运行。"), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
     $leaf = 'session-package-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
     $outDir = Join-Path $parent $leaf
     $a = @('export', '-DshHome', (Get-EffectiveDshHome), '-SessionIds', ($ids -join ','), '-OutDir', $outDir)
     $res = Invoke-MainWithUi -ScriptPath $script:sessionScript -Arguments $a -NeedClosed
     if ($res -and $res.ExitCode -eq 0) {
-        [void][System.Windows.Forms.MessageBox]::Show(("已导出到：`n" + $outDir + "`n`n把这个会话包文件夹复制到另一台电脑，再用「对话迁移」导入到任意工作区。"), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        Add-Log ("导出位置: " + $outDir + "`r`n")
+        [void][System.Windows.Forms.MessageBox]::Show(("已导出到：`n" + $outDir + "`n`n把这个会话包文件夹复制到另一台电脑，再用「对话导入」导入到任意工作区。"), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
     }
 })
 
@@ -2030,20 +2282,18 @@ $script:btnSessionExportZip.Add_Click({
         [void][System.Windows.Forms.MessageBox]::Show('请先在列表中勾选要导出的本机会话。', 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         return
     }
-    $sfd = New-Object System.Windows.Forms.SaveFileDialog
-    $sfd.Title = '保存会话包 ZIP'
-    $sfd.Filter = 'ZIP 会话包 (*.zip)|*.zip'
-    $sfd.FileName = 'session-package-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.zip'
-    $init = Get-EffectiveExportDir
-    if (Test-Path -LiteralPath $init) { $sfd.InitialDirectory = $init }
-    if ($sfd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
-    $zipPath = $sfd.FileName
-    $outArg = $zipPath
-    if ($zipPath -match '(?i)\.zip$') { $outArg = $zipPath.Substring(0, $zipPath.Length - 4) } else { $zipPath = $zipPath + '.zip' }
+    $parent = Get-EffectiveExportDir
+    if (-not (Test-ExportDirWritable $parent)) {
+        [void][System.Windows.Forms.MessageBox]::Show(("无法写入导出文件夹：`n" + $parent + "`n`n请将工具放在可写文件夹中运行。"), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+    $zipPath = Join-Path $parent ('session-package-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.zip')
+    $outArg = $zipPath.Substring(0, $zipPath.Length - 4)
     $a = @('export', '-DshHome', (Get-EffectiveDshHome), '-SessionIds', ($ids -join ','), '-OutDir', $outArg, '-Zip')
     $res = Invoke-MainWithUi -ScriptPath $script:sessionScript -Arguments $a -NeedClosed
     if ($res -and $res.ExitCode -eq 0) {
-        [void][System.Windows.Forms.MessageBox]::Show(("已导出：`n" + $zipPath + "`n`n复制这个 ZIP 到另一台电脑，再用「对话迁移」的「选择会话包 ZIP」导入。"), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        Add-Log ("导出位置: " + $zipPath + "`r`n")
+        [void][System.Windows.Forms.MessageBox]::Show(("已导出：`n" + $zipPath + "`n`n复制这个 ZIP 到另一台电脑，再用「对话导入」页的「选择会话包 ZIP」导入。"), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
     }
 })
 
@@ -2096,7 +2346,9 @@ $script:btnSessionImport.Add_Click({
                 $doneMsg = "导入（移动）完成。`n`n启动 DSH 后，在目标工作区（" + $target + "）即可打开导入的对话继续。`n`n注意：同一段对话请只在一台电脑上继续。"
             }
             [void][System.Windows.Forms.MessageBox]::Show($doneMsg, 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-            Load-LocalSessionList
+            if ($script:sessionSourcePath) {
+                Load-BundleSessionList -BundlePath $script:sessionSourcePath
+            }
         }
     } catch {
         Add-Log ('导入失败：' + $_.Exception.Message + "`r`n")
@@ -2116,7 +2368,6 @@ $script:btnSave.Add_Click({
             @('repo', $script:txtRepo.Text.Trim()),
             @('dshHome', $script:txtDshHome.Text.Trim()),
             @('profile', $script:txtProfile.Text.Trim()),
-            @('exportDir', $script:txtExportDir.Text.Trim()),
             @('backupDir', $script:txtBackupDir.Text.Trim())
         )
         foreach ($pair in $pairs) {
@@ -2128,6 +2379,7 @@ $script:btnSave.Add_Click({
                 $obj[$key] = $val
             }
         }
+        if ($obj.Contains('exportDir')) { $obj.Remove('exportDir') }
         $obj['autoInstallPlugins'] = [bool]$script:chkAutoInstall.Checked
         $json = $obj | ConvertTo-Json -Depth 10
         [System.IO.File]::WriteAllText($script:configPath, $json, (New-Object System.Text.UTF8Encoding($false)))
@@ -2147,12 +2399,12 @@ $btnBrowseDshHome.Add_Click({
     if ($p) { $script:txtDshHome.Text = $p }
 })
 $btnBrowseRepo.Add_Click({
-    $p = Select-FolderDialog '选择快照或 GitHub 仓库目录' $script:txtRepo.Text
+$p = Select-FolderDialog '选择默认快照目录' $script:txtRepo.Text
     if ($p) { $script:txtRepo.Text = $p }
 })
 $btnBrowseExport.Add_Click({
-    $p = Select-FolderDialog '选择默认导出目录' $script:txtExportDir.Text
-    if ($p) { $script:txtExportDir.Text = $p }
+    if ($script:busy) { return }
+    Open-ExportFolder
 })
 $btnBrowseBackup.Add_Click({
     $p = Select-FolderDialog '选择还原前的本机备份目录' $script:txtBackupDir.Text
@@ -2237,11 +2489,11 @@ $script:btnBackupOpen.Add_Click({
         [void][System.Windows.Forms.MessageBox]::Show(("备份目录不存在：`n" + $bd + "`n`n执行导出、导入、删除或还原后会自动生成备份。"), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         return
     }
-    try {
-        Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $bd + '"')
-    } catch {
-        Add-Log ('打开备份目录失败：' + $_.Exception.Message + "`r`n")
-        [void][System.Windows.Forms.MessageBox]::Show(('打开备份目录失败：' + $_.Exception.Message), 'DSH 搬家工具', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+    if (Open-FolderInExplorer -Path $bd) {
+        Add-Log ("已打开备份目录: " + $bd + "`r`n")
+    } else {
+        Add-Log ("无法调用资源管理器，改为显示备份文件夹内容: " + $bd + "`r`n")
+        Show-FolderContentsDialog -Path $bd -Reason $script:folderOpenError
     }
 })
 
@@ -2403,6 +2655,17 @@ $form.Add_FormClosing({
 $tabs.Add_SelectedIndexChanged({
     Update-Summary
     try {
+        if ($tabs.SelectedTab -eq $tabExport) {
+            Move-SessionPanelToTab $tabExport 140
+            if (-not $script:busy -and $script:sessionListMode -ne 'local') {
+                Load-LocalSessionList
+            }
+        } elseif ($tabs.SelectedTab -eq $tabImport) {
+            Move-SessionPanelToTab $tabImport 114
+            if (-not $script:busy -and $script:sessionListMode -ne 'bundle') {
+                Clear-SessionListForBundle
+            }
+        }
         if ($tabs.SelectedTab -eq $tabBackups -and (-not $script:backupLoaded) -and (-not $script:backupsLoading) -and (-not $script:busy)) {
             Load-BackupList -Auto
         }
@@ -2413,7 +2676,7 @@ $form.Add_Shown({
     Update-Summary
     Add-Log "DSH 搬家工具已启动。`r`n"
     Add-Log "操作前请完全退出 DSH；同一时间只在一台电脑上使用。`r`n"
-    Add-Log "导出/还原不会修改此工具脚本所在的文件夹，除非该文件夹本身是快照/仓库并被选择为输出或还原对象。`r`n"
+Add-Log "导出/还原不会修改此工具脚本所在的文件夹，除非该文件夹本身是快照并被选择为输出或还原对象。`r`n"
 })
 
 Update-Summary

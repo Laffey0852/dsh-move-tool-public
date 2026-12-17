@@ -600,13 +600,15 @@ id_rsa
 id_ed25519
 # Machine-specific local config
 /dsh-backup.config.json
+/.dsh-tmp/
+/exports/
 "@
     Write-Utf8NoBom -Path $gitignorePath -Text ($text + "`n")
     $attrPath = Join-Path $Repo '.gitattributes'
     # Snapshots must keep exact bytes; never let Git normalize CRLF/LF.
     Write-Utf8NoBom -Path $attrPath -Text "* -text`n"
     if ($Repo.TrimEnd('\') -ne $scriptDir.TrimEnd('\')) {
-        foreach ($f in @('dsh-git-backup.ps1', 'dsh-oneclick.ps1', 'dsh-gui.ps1', 'dsh-session-helper.js', 'dsh-session-move.ps1', 'README.md', 'dsh-backup.config.example.json')) {
+        foreach ($f in @('dsh-git-backup.ps1', 'dsh-gui.ps1', 'dsh-session-helper.js', 'dsh-session-move.ps1', 'README.md', 'dsh-backup.config.example.json')) {
             $src = Join-Path $scriptDir $f
             if (Test-Path -LiteralPath $src -PathType Leaf) {
                 Copy-Item -LiteralPath $src -Destination (Join-Path $Repo $f) -Force
@@ -1743,6 +1745,10 @@ if ($Action -eq 'export') {
         throw ("DSH_HOME not found: {0}" -f $DshHome)
     }
     $outFull = [IO.Path]::GetFullPath($OutDir).TrimEnd('\')
+    $exportsRoot = [IO.Path]::GetFullPath((Join-Path $scriptDir 'exports')).TrimEnd('\')
+    if (-not $outFull.StartsWith($exportsRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw ("OutDir must be inside the tool's exports folder: {0} (got {1}). Put exported files and ZIPs under the tool directory." -f $exportsRoot, $outFull)
+    }
     $root = [IO.Path]::GetPathRoot($outFull).TrimEnd('\')
     if ($outFull.Equals($root, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'OutDir cannot be a drive root. Choose a dedicated folder such as D:\dsh-snapshot.'

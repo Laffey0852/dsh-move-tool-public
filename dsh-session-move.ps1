@@ -49,17 +49,24 @@ if (-not $DshHome) { $DshHome = $env:DSH_HOME }
 if (-not $DshHome) { $DshHome = Join-Path $env:USERPROFILE '.dsh' }
 $DshHome = [IO.Path]::GetFullPath($DshHome).TrimEnd('\')
 
-function Get-DefaultExportDir {
-    $d = [string](Get-CfgValue -Name 'exportDir' -Default '')
-    if ($d) { return $d }
-    if (Test-Path -LiteralPath 'D:\') { return 'D:\dsh-snapshot' }
-    return (Join-Path $env:USERPROFILE 'dsh-snapshot')
+function Test-ExportDirWritable {
+    param([string]$Dir)
+    try {
+        if ([string]::IsNullOrWhiteSpace($Dir)) { return $false }
+        if (-not [System.IO.Directory]::Exists($Dir)) { [void][System.IO.Directory]::CreateDirectory($Dir) }
+        $probe = Join-Path $Dir ('.dsh-write-test-' + [guid]::NewGuid().ToString('N') + '.tmp')
+        [System.IO.File]::WriteAllText($probe, 'ok')
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch { return $false }
 }
 
 function Get-EffectiveSessionExportDir {
-    $d = [string](Get-CfgValue -Name 'sessionExportDir' -Default '')
-    if ($d) { return $d }
-    return (Join-Path (Get-DefaultExportDir) 'session-packages')
+    $dir = Join-Path $scriptDir 'exports'
+    try {
+        if (-not [System.IO.Directory]::Exists($dir)) { [void][System.IO.Directory]::CreateDirectory($dir) }
+    } catch { }
+    return $dir
 }
 
 function Test-DshRunning {
@@ -557,8 +564,12 @@ if ($Action -eq 'export') {
     $ids = @(Split-SessionIds -Text $SessionIds)
     if ($ids.Count -eq 0) { throw '请至少指定一个会话 ID（-SessionIds）。' }
     $outArg = $OutDir
-    if (-not $outArg) { $outArg = Get-EffectiveSessionExportDir }
+    if (-not $outArg) { $outArg = Join-Path (Get-EffectiveSessionExportDir) ('session-package-' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
     $outFull = [IO.Path]::GetFullPath($outArg).TrimEnd('\')
+    $exportsRoot = [IO.Path]::GetFullPath((Get-EffectiveSessionExportDir)).TrimEnd('\')
+    if (-not $outFull.StartsWith($exportsRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw ("会话包只能导出到工具目录下的 exports 文件夹内：{0}" -f $exportsRoot)
+    }
     $rootOfOut = [IO.Path]::GetPathRoot($outFull).TrimEnd('\')
     if ($outFull -ieq $rootOfOut) { throw '不能导出到磁盘根目录，请选择子目录。' }
     if ($outFull -ieq $DshHome -or $outFull.StartsWith($DshHome + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -607,7 +618,7 @@ if ($Action -eq 'export') {
                 Write-Output ("警告: 缺少附件 {0} {1}" -f $m.type, $m.attachmentId)
             }
         }
-        Write-Output '提示：在另一台电脑上用 DSH 的“对话迁移”把此会话包导入任意工作区即可继续这段对话。'
+        Write-Output '提示：在另一台电脑上用 DSH 的“对话导入”页把此会话包导入任意工作区即可继续这段对话。'
     } catch {
         Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
         if ($Zip -and (Test-Path -LiteralPath $zipFull -PathType Leaf)) { Remove-Item -LiteralPath $zipFull -Force -ErrorAction SilentlyContinue }
